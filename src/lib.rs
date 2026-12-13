@@ -13,23 +13,26 @@
 //! product in the tone-swap guard, so the outputs agree to a tolerance, not
 //! bit for bit. The lake therefore treats this reducer as its own feature
 //! specification (`reducer = "native-<REDUCER_VERSION>"` in the decode
-//! parameters), and the parity gate in monad-knowledge
-//! (`tests/lake/test_native_parity.py`) states the tolerances per column.
+//! parameters), and the parity test in monad-knowledge
+//! (`tests/lake/test_native_reducer.py`) states the tolerances per column.
 //!
 //! Bump [REDUCER_VERSION] whenever a change here can move an output value:
 //! it is part of the feature specification digest, so a bump requeues the
 //! archive and a forgotten bump would mix two reducers under one id.
 
+pub mod fixtures;
 pub mod frame;
+pub mod frames;
 pub mod npcompat;
 pub mod reduce;
+pub mod rows;
 pub mod source;
 
 #[cfg(feature = "python")]
 mod python;
 
 /// The semantic version of the reduction this crate computes. See the module doc.
-pub const REDUCER_VERSION: &str = "2";
+pub const REDUCER_VERSION: &str = "3";
 
 /// The `monad_knowledge.lake.schema.REDUCTION_SCHEMA` this crate ports.
 pub const REDUCTION_SCHEMA: i64 = 7;

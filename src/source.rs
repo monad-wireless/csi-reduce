@@ -74,6 +74,18 @@ fn is_truncation(err: &CsiqError) -> bool {
 impl Records {
     /// Open *path*. Errors opening the container are returned here, before any record.
     pub fn open(path: &Path, kind: Kind) -> Result<Self, String> {
+        Self::open_with(path, kind, false)
+    }
+
+    /// As [Records::open], but a `capture.raw` record keeps its 272-byte driver
+    /// header (IP-185 `frames`). A container record carries the header as a TLV
+    /// whenever the writer kept it, so this changes the raw path only. The
+    /// reducer keeps using [Records::open]: its output must not depend on it.
+    pub fn open_keeping_header(path: &Path, kind: Kind) -> Result<Self, String> {
+        Self::open_with(path, kind, true)
+    }
+
+    fn open_with(path: &Path, kind: Kind, keep_header: bool) -> Result<Self, String> {
         let stream = open_stream(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let inner = match kind {
             Kind::Csiq => Inner::Csiq(
@@ -81,7 +93,9 @@ impl Records {
                     .map_err(|e| format!("TruncatedCapture or bad container: {e}"))?,
             ),
             // `read_raw(path)` with its default width: the raw header carries none.
-            Kind::Raw => Inner::Raw(RawReader::new(stream, Width::Noht)),
+            Kind::Raw => {
+                Inner::Raw(RawReader::new(stream, Width::Noht).keeping_vendor_hdr(keep_header))
+            }
         };
         Ok(Records {
             inner: Some(inner),

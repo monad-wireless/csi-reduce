@@ -1,0 +1,470 @@
+//! IP-185 stage `frames`: every record of one capture unit, verbatim, as Parquet.
+//!
+//! One call per capture unit. The container (or `capture.raw`) is parsed once and
+//! every record becomes one row of `csi_frames` in the next-generation lake
+//! (`lake2_frames`, IP-185 Q55): the integer I/Q, the 272-byte driver header and
+//! every field the reader decodes. Nothing is derived here: the per-frame scalars
+//! (`rssi`, the ratio amplitude and phase, ...) belong to `packets`, which the
+//! `features` stage writes (IP-185 slice 2).
+//!
+//! ## What a call writes
+//!
+//! One Parquet file per UTC day (`dt`) of the unit, in `out_dir`, named
+//! `part-<dt>.parquet`. Rows are sorted by `(t_ns, ordinal)` and written in row
+//! groups of [ROW_GROUP_ROWS], compressed with zstd at [ZSTD_LEVEL], with a Bloom
+//! filter on `smac` (Q31). `dt` and `host` are not columns of the file: the lake
+//! stores them in the hive path.
+//!
+//! A record whose `t_ns` is 0 belongs to the `dt` of the unit's first non-zero
+//! timestamp (in container order), or to `UnitKey::fallback_dt_days` when the unit
+//! has none. Such rows sort first in their file, by `ordinal`.
+//!
+//! The returned [FramesOut] is the manifest Python commits from (Q56): the parts
+//! with their row counts and time ranges, and one entry per link (transmitter ×
+//! geometry) for the link index (Q31).
+//!
+//! Memory: the whole unit is held as records until it is sorted, about the size
+//! of the decompressed container (150 to 600 MB for a 30-minute unit, measured
+//! sizes in IP-185 Phase 0).
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use arrow_array::builder::{BinaryBuilder, Int16Builder, ListBuilder};
+use arrow_array::{
+    ArrayRef, BooleanArray, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use csiq::{CsiRecord, FtmUnwrapper};
+use parquet::arrow::ArrowWriter;
+use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::properties::WriterProperties;
+use parquet::schema::types::ColumnPath;
+
+use crate::frame::{mac_string, modulation_label};
+use crate::source::{Kind, Records};
+
+/// Version of the `csi_frames` row this module writes. Part of the frames
+/// specification digest: a change of a column, its meaning, the sort, the row
+/// group size or the compression is a new version.
+pub const FRAMES_VERSION: &str = "1";
+
+/// Rows per Parquet row group (IP-185 Q28, kept in Q34).
+pub const ROW_GROUP_ROWS: usize = 16_384;
+
+/// zstd level of every frames file (IP-185 Q28).
+pub const ZSTD_LEVEL: i32 = 9;
+
+const NS_PER_DAY: i64 = 86_400_000_000_000;
+
+/// Which capture unit a call decodes. Written into every row.
+#[derive(Debug, Clone)]
+pub struct UnitKey {
+    pub session_id: String,
+    /// `None` for an unsegmented session root.
+    pub segment_index: Option<i32>,
+    /// 0 for a session root, else the segment number.
+    pub segment_key: i32,
+    /// Days since 1970-01-01 (UTC) for a unit whose records all carry `t_ns = 0`:
+    /// the session's start day.
+    pub fallback_dt_days: i32,
+}
+
+/// One Parquet file of the unit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub path: PathBuf,
+    /// `YYYY-MM-DD`, UTC.
+    pub dt: String,
+    pub rows: u64,
+    /// Smallest and largest non-zero `t_ns` in the file; 0 when it holds none.
+    pub t_ns_min: i64,
+    pub t_ns_max: i64,
+    /// Rows with `t_ns = 0`.
+    pub zero_t_rows: u64,
+}
+
+/// One link of the unit: a transmitter in one geometry (IP-185 Q31).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Link {
+    pub smac: String,
+    pub ntone: u16,
+    pub nrx: u8,
+    pub ntx: u8,
+    pub frames: u64,
+    /// Over the link's non-zero timestamps; 0 when it has none.
+    pub t_ns_min: i64,
+    pub t_ns_max: i64,
+}
+
+/// The manifest of one call.
+#[derive(Debug, Clone)]
+pub struct FramesOut {
+    pub frames_version: &'static str,
+    pub records: u64,
+    /// The reader's message when the container stopped part-way.
+    pub truncation: Option<String>,
+    pub parts: Vec<Part>,
+    pub links: Vec<Link>,
+}
+
+/// One record of a unit with its position and clocks, as read.
+pub struct Row {
+    pub ordinal: i64,
+    pub t_ns: i64,
+    /// FTM unwrapped in container order.
+    pub ftm: i64,
+    pub rec: CsiRecord,
+}
+
+/// The Arrow schema of a `csi_frames` file, in column order.
+pub fn schema() -> SchemaRef {
+    let list_i16 = || DataType::List(Arc::new(Field::new("item", DataType::Int16, true)));
+    Arc::new(Schema::new(vec![
+        Field::new("session_id", DataType::Utf8, false),
+        Field::new("segment_index", DataType::Int32, true),
+        Field::new("segment_key", DataType::Int32, false),
+        Field::new("ordinal", DataType::Int64, false),
+        Field::new("t_ns", DataType::Int64, false),
+        Field::new("ftm_raw", DataType::UInt32, false),
+        Field::new("ftm", DataType::Int64, false),
+        Field::new("us", DataType::UInt32, false),
+        Field::new("mono_us", DataType::UInt64, true),
+        Field::new("seq", DataType::UInt8, false),
+        Field::new("rnf", DataType::UInt32, false),
+        Field::new("modulation", DataType::Utf8, true),
+        Field::new("mcs", DataType::UInt8, true),
+        Field::new("nss", DataType::UInt8, true),
+        Field::new("bandwidth_code", DataType::Int16, true),
+        Field::new("antenna_sel", DataType::Int16, true),
+        Field::new("channel", DataType::UInt32, false),
+        Field::new("width", DataType::UInt16, false),
+        Field::new("smac", DataType::Utf8, false),
+        Field::new("ntone", DataType::UInt16, false),
+        Field::new("nrx", DataType::UInt8, false),
+        Field::new("ntx", DataType::UInt8, false),
+        Field::new("rssi_chains", list_i16(), false),
+        Field::new("node_temp_mc", DataType::Int32, true),
+        Field::new("node_throttle", DataType::UInt32, true),
+        Field::new("node_spool_free", DataType::UInt64, true),
+        Field::new("node_load_m", DataType::UInt32, true),
+        Field::new("node_nic_temp_c", DataType::Int32, true),
+        Field::new("sensing_kind", DataType::UInt8, true),
+        Field::new("sensing_setup_id", DataType::UInt16, true),
+        Field::new("sensing_instance_id", DataType::UInt64, true),
+        Field::new("sensing_offset_us", DataType::Int32, true),
+        Field::new("sensing_peer_tx_unix_ns", DataType::UInt64, true),
+        Field::new("iq", list_i16(), false),
+        Field::new("vendor_hdr", DataType::Binary, true),
+        Field::new("zero_iq", DataType::Boolean, false),
+    ]))
+}
+
+fn props() -> WriterProperties {
+    WriterProperties::builder()
+        .set_compression(Compression::ZSTD(
+            ZstdLevel::try_new(ZSTD_LEVEL).expect("zstd level 9 is valid"),
+        ))
+        .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
+        .set_column_bloom_filter_enabled(ColumnPath::from("smac"), true)
+        .set_column_bloom_filter_fpp(ColumnPath::from("smac"), 0.01)
+        .set_column_bloom_filter_max_ndv(ColumnPath::from("smac"), 256)
+        .build()
+}
+
+/// `YYYY-MM-DD` of a day number (days since 1970-01-01, proleptic Gregorian).
+pub fn day_string(days: i32) -> String {
+    // Howard Hinnant's civil_from_days.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn batch(key: &UnitKey, rows: &[&Row]) -> Result<RecordBatch, String> {
+    let n = rows.len();
+    let mut rssi = ListBuilder::new(Int16Builder::new());
+    let mut iq = ListBuilder::new(Int16Builder::with_capacity(n * 208));
+    let mut hdr = BinaryBuilder::new();
+    for r in rows {
+        rssi.values().append_slice(&r.rec.rssi);
+        rssi.append(true);
+        iq.values().append_slice(&r.rec.iq);
+        iq.append(true);
+        match &r.rec.vendor_hdr {
+            Some(h) => hdr.append_value(h),
+            None => hdr.append_null(),
+        }
+    }
+    let phy = |f: fn(&csiq::PhyLabel) -> u8| -> UInt8Array {
+        rows.iter().map(|r| r.rec.phy.as_ref().map(f)).collect()
+    };
+    let cols: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(vec![key.session_id.as_str(); n])),
+        Arc::new(Int32Array::from(vec![key.segment_index; n])),
+        Arc::new(Int32Array::from(vec![key.segment_key; n])),
+        Arc::new(rows.iter().map(|r| r.ordinal).collect::<Int64Array>()),
+        Arc::new(rows.iter().map(|r| r.t_ns).collect::<Int64Array>()),
+        Arc::new(rows.iter().map(|r| r.rec.ftm).collect::<UInt32Array>()),
+        Arc::new(rows.iter().map(|r| r.ftm).collect::<Int64Array>()),
+        Arc::new(rows.iter().map(|r| r.rec.us).collect::<UInt32Array>()),
+        Arc::new(rows.iter().map(|r| r.rec.mono_us).collect::<UInt64Array>()),
+        Arc::new(rows.iter().map(|r| r.rec.seq).collect::<UInt8Array>()),
+        Arc::new(rows.iter().map(|r| r.rec.rnf).collect::<UInt32Array>()),
+        Arc::new(
+            rows.iter()
+                .map(|r| r.rec.phy.map(|p| modulation_label(p.modulation)))
+                .collect::<StringArray>(),
+        ),
+        Arc::new(phy(|p| p.mcs)),
+        Arc::new(phy(|p| p.nss)),
+        Arc::new(
+            rows.iter()
+                .map(|r| r.rec.bw_antsel.map(|b| b.bandwidth.to_code() as i16))
+                .collect::<Int16Array>(),
+        ),
+        Arc::new(
+            rows.iter()
+                .map(|r| r.rec.bw_antsel.map(|b| b.antenna_sel as i16))
+                .collect::<Int16Array>(),
+        ),
+        Arc::new(rows.iter().map(|r| r.rec.channel).collect::<UInt32Array>()),
+        Arc::new(
+            rows.iter()
+                .map(|r| r.rec.width.to_code())
+                .collect::<UInt16Array>(),
+        ),
+        Arc::new(
+            rows.iter()
+                .map(|r| Some(mac_string(&r.rec.src_mac)))
+                .collect::<StringArray>(),
+        ),
+        Arc::new(rows.iter().map(|r| r.rec.ntone).collect::<UInt16Array>()),
+        Arc::new(rows.iter().map(|r| r.rec.nrx).collect::<UInt8Array>()),
+        Arc::new(rows.iter().map(|r| r.rec.ntx).collect::<UInt8Array>()),
+        Arc::new(rssi.finish()),
+        Arc::new(
+            rows.iter()
+                .map(|r| r.rec.node.temp_mc)
+                .collect::<Int32Array>(),
+        ),
+        Arc::new(
+            rows.iter()
+                .map(|r| r.rec.node.throttle_flags)
+                .collect::<UInt32Array>(),
+        ),
+        Arc::new(
+            rows.iter()
+                .map(|r| r.rec.node.spool_free_bytes)
+                .collect::<UInt64Array>(),
+        ),
+        Arc::new(
+            rows.iter()
+                .map(|r| r.rec.node.load_m)
+                .collect::<UInt32Array>(),
+        ),
+        Arc::new(
+            rows.iter()
+                .map(|r| r.rec.node.nic_temp_c)
+                .collect::<Int32Array>(),
+        ),
+        Arc::new(
+            rows.iter()
+                .map(|r| r.rec.sensing.map(|s| s.kind))
+                .collect::<UInt8Array>(),
+        ),
+        Arc::new(
+            rows.iter()
+                .map(|r| r.rec.sensing.map(|s| s.setup_id))
+                .collect::<UInt16Array>(),
+        ),
+        Arc::new(
+            rows.iter()
+                .map(|r| r.rec.sensing.map(|s| s.instance_id))
+                .collect::<UInt64Array>(),
+        ),
+        Arc::new(
+            rows.iter()
+                .map(|r| r.rec.sensing.map(|s| s.offset_us))
+                .collect::<Int32Array>(),
+        ),
+        Arc::new(
+            rows.iter()
+                .map(|r| r.rec.sensing.map(|s| s.peer_tx_unix_ns))
+                .collect::<UInt64Array>(),
+        ),
+        Arc::new(iq.finish()),
+        Arc::new(hdr.finish()),
+        Arc::new(
+            rows.iter()
+                .map(|r| Some(r.rec.iq.iter().all(|v| *v == 0)))
+                .collect::<BooleanArray>(),
+        ),
+    ];
+    RecordBatch::try_new(schema(), cols).map_err(|e| format!("frames batch: {e}"))
+}
+
+fn write_part(key: &UnitKey, dt: &str, rows: &[&Row], out_dir: &Path) -> Result<Part, String> {
+    let path = out_dir.join(format!("part-{dt}.parquet"));
+    let file = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut w = ArrowWriter::try_new(file, schema(), Some(props()))
+        .map_err(|e| format!("frames writer: {e}"))?;
+    for chunk in rows.chunks(ROW_GROUP_ROWS) {
+        w.write(&batch(key, chunk)?)
+            .map_err(|e| format!("frames write: {e}"))?;
+        // One row group per chunk, so a group never spans two chunks.
+        w.flush().map_err(|e| format!("frames flush: {e}"))?;
+    }
+    w.close().map_err(|e| format!("frames close: {e}"))?;
+    let nonzero = rows.iter().map(|r| r.t_ns).filter(|t| *t != 0);
+    let (lo, hi) = nonzero.fold((i64::MAX, i64::MIN), |(a, b), t| (a.min(t), b.max(t)));
+    let has = lo != i64::MAX;
+    Ok(Part {
+        path,
+        dt: dt.to_string(),
+        rows: rows.len() as u64,
+        t_ns_min: if has { lo } else { 0 },
+        t_ns_max: if has { hi } else { 0 },
+        zero_t_rows: rows.iter().filter(|r| r.t_ns == 0).count() as u64,
+    })
+}
+
+fn links(rows: &[Row]) -> Vec<Link> {
+    let mut by: BTreeMap<(String, u16, u8, u8), Link> = BTreeMap::new();
+    for r in rows {
+        let smac = mac_string(&r.rec.src_mac);
+        let k = (smac.clone(), r.rec.ntone, r.rec.nrx, r.rec.ntx);
+        let l = by.entry(k).or_insert(Link {
+            smac,
+            ntone: r.rec.ntone,
+            nrx: r.rec.nrx,
+            ntx: r.rec.ntx,
+            frames: 0,
+            t_ns_min: 0,
+            t_ns_max: 0,
+        });
+        l.frames += 1;
+        if r.t_ns != 0 {
+            l.t_ns_min = if l.t_ns_min == 0 {
+                r.t_ns
+            } else {
+                l.t_ns_min.min(r.t_ns)
+            };
+            l.t_ns_max = l.t_ns_max.max(r.t_ns);
+        }
+    }
+    by.into_values().collect()
+}
+
+/// Decode one capture unit into `csi_frames` parts. See the module doc.
+pub fn frames_unit(
+    path: &Path,
+    kind: Kind,
+    key: &UnitKey,
+    out_dir: &Path,
+) -> Result<FramesOut, String> {
+    let (rows, truncation) = read_rows(path, kind)?;
+    write_frames(key, &rows, truncation, out_dir)
+}
+
+/// IP-185 one pass (Q13): write the frames parts, then reduce the same rows.
+///
+/// Packet batches go to `sink`; the reduction holds `blocks`, `motion`, the
+/// census and the window index.
+pub fn unit_pass(
+    path: &Path,
+    kind: Kind,
+    key: &UnitKey,
+    out_dir: &Path,
+    params: crate::reduce::Params,
+    sink: impl FnMut(crate::reduce::PacketBatch) -> Result<(), String>,
+) -> Result<(FramesOut, crate::reduce::Reduction), String> {
+    let (rows, truncation) = read_rows(path, kind)?;
+    let frames = write_frames(key, &rows, truncation.clone(), out_dir)?;
+    let reduction = crate::rows::reduce_rows(&rows, params, truncation, sink)?;
+    Ok((frames, reduction))
+}
+
+/// Every record of a capture in container order, and the reader's truncation note.
+pub fn read_rows(path: &Path, kind: Kind) -> Result<(Vec<Row>, Option<String>), String> {
+    let mut src = Records::open_keeping_header(path, kind)?;
+    let mut unwrap = FtmUnwrapper::new();
+    let mut rows: Vec<Row> = Vec::new();
+    while let Some(rec) = src.next_record()? {
+        let t_ns = i64::try_from(rec.unix_ts_ns).map_err(|_| {
+            format!(
+                "record {}: t_ns {} out of range",
+                rows.len(),
+                rec.unix_ts_ns
+            )
+        })?;
+        let ftm = unwrap.push(rec.ftm) as i64;
+        rows.push(Row {
+            ordinal: rows.len() as i64,
+            t_ns,
+            ftm,
+            rec,
+        });
+    }
+    let truncation = src.truncation.take();
+    Ok((rows, truncation))
+}
+
+/// Write `rows` as one Parquet part per UTC day into `out_dir`.
+pub fn write_frames(
+    key: &UnitKey,
+    rows: &[Row],
+    truncation: Option<String>,
+    out_dir: &Path,
+) -> Result<FramesOut, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    let records = rows.len() as u64;
+    let first_day = rows
+        .iter()
+        .find(|r| r.t_ns != 0)
+        .map(|r| r.t_ns.div_euclid(NS_PER_DAY) as i32)
+        .unwrap_or(key.fallback_dt_days);
+    let mut by_day: BTreeMap<i32, Vec<&Row>> = BTreeMap::new();
+    for r in rows {
+        let day = if r.t_ns == 0 {
+            first_day
+        } else {
+            r.t_ns.div_euclid(NS_PER_DAY) as i32
+        };
+        by_day.entry(day).or_default().push(r);
+    }
+    let mut parts = Vec::with_capacity(by_day.len());
+    for (day, mut day_rows) in by_day {
+        day_rows.sort_by_key(|r| (r.t_ns, r.ordinal));
+        parts.push(write_part(key, &day_string(day), &day_rows, out_dir)?);
+    }
+    Ok(FramesOut {
+        frames_version: FRAMES_VERSION,
+        records,
+        truncation,
+        parts,
+        links: links(rows),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn day_string_matches_known_dates() {
+        assert_eq!(day_string(0), "1970-01-01");
+        assert_eq!(day_string(20_800), "2026-12-13");
+        assert_eq!(day_string(-1), "1969-12-31");
+        assert_eq!(day_string(11_016), "2000-02-29");
+    }
+}

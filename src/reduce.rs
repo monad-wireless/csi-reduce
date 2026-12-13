@@ -8,6 +8,7 @@
 use std::f64::consts::PI;
 use std::path::Path;
 
+use csiq::CsiRecord;
 use indexmap::IndexMap;
 
 use crate::frame::{self, Frame, FEATURE_BATCH};
@@ -84,6 +85,9 @@ pub struct PacketBatch {
     pub ratio_phase_valid: Vec<u8>,
     pub tone_swapped: Vec<u8>,
     pub tone_swapped_valid: Vec<u8>,
+    /// The record's position in its container (IP-185 [RowReducer] only; empty
+    /// from [reduce_segment]). Joins `packets` to `csi_frames`.
+    pub ordinal: Vec<i64>,
     /// The `smac` and `modulation` dictionaries as they stand at this batch.
     /// They only grow, so they name every code above.
     pub macs: Vec<String>,
@@ -1001,9 +1005,392 @@ pub fn reduce_segment(
     Ok(st.out)
 }
 
+// ── IP-185: the reducer over frame rows ─────────────────────────────────────
+//
+// [reduce_segment] above is the running decoder's path and does not change
+// before the IP-185 switch. [RowReducer] is its per-record loop, copied, with
+// the three rule changes IP-185 decided:
+//
+// - Q29/Q66: `rssi` is the largest chain that measured; 0 and -127 are both
+//   left out, and a frame where no chain measured has no `rssi`.
+// - Q25: no warm-up drop. Every window is computed; the consumer filters by
+//   `session_age_s`, which the caller derives from the session start (Q52).
+// - Q38: the caller computes the frame features per 10 s UTC window, not per
+//   4,096 records (see `rows.rs`). The loop itself is unchanged by that.
+//
+// Records are fed in container order, so the FTM unwrap, the orientation state
+// and the step features see the order the old path saw. The copy is deleted
+// with the old path after the switch.
+
+/// `rssi` under Q29/Q66: the largest chain that measured.
+pub fn rssi_measured(rssi: &[i16]) -> Option<i16> {
+    rssi.iter()
+        .copied()
+        .filter(|&v| v != 0 && v != RSSI_NO_MEASUREMENT)
+        .max()
+}
+
+/// The per-record loop of [reduce_segment] as a push API, with the IP-185 rules.
+pub struct RowReducer<S: FnMut(PacketBatch) -> Result<(), String>> {
+    st: State,
+    class_cache: IndexMap<Class, usize>,
+    mac_cache: IndexMap<String, u32>,
+    mod_cache: IndexMap<String, u32>,
+    census: IndexMap<usize, (usize, u8, u8, std::collections::BTreeSet<u32>)>,
+    windows: IndexMap<(usize, i64), [i64; 3]>,
+    window_meta: IndexMap<usize, (u8, u8)>,
+    inj_prev: IndexMap<usize, (f64, f64)>,
+    inj_orient: IndexMap<usize, Orientation>,
+    unwrap: csiq::FtmUnwrapper,
+    pending: PacketBatch,
+    sink: S,
+}
+
+impl<S: FnMut(PacketBatch) -> Result<(), String>> RowReducer<S> {
+    /// `params.warmup_seconds` is ignored: IP-185 drops no warm-up (Q25).
+    pub fn new(params: Params, sink: S) -> Result<Self, String> {
+        let sub_ns = 1i64.max(py_int(SUBWINDOW_SECONDS * 1e9));
+        let motion_ns = 1i64.max(py_int(params.motion_seconds * 1e9));
+        let block_ns = 1i64.max(py_int(params.block_seconds * 1e9));
+        if params.utc_origin && (block_ns % motion_ns != 0 || motion_ns % sub_ns != 0) {
+            return Err(format!(
+                "origin_policy='utc' needs block_seconds ({}) to be a whole number of {} s rows and those a whole number of {} s sub-windows",
+                params.block_seconds, params.motion_seconds, SUBWINDOW_SECONDS
+            ));
+        }
+        let block_div = py_int(params.block_seconds * 1e9);
+        Ok(RowReducer {
+            st: State {
+                p: params,
+                sub_ns,
+                motion_ns,
+                block_ns,
+                block_div,
+                origin_ns: None,
+                first_ns: None,
+                newest_index: -1,
+                newest_sub: -1,
+                groups_for: IndexMap::new(),
+                open_blocks: IndexMap::new(),
+                open_subs: IndexMap::new(),
+                open_motion: IndexMap::new(),
+                open_scalars: IndexMap::new(),
+                out: Reduction::default(),
+            },
+            class_cache: IndexMap::new(),
+            mac_cache: IndexMap::new(),
+            mod_cache: IndexMap::new(),
+            census: IndexMap::new(),
+            windows: IndexMap::new(),
+            window_meta: IndexMap::new(),
+            inj_prev: IndexMap::new(),
+            inj_orient: IndexMap::new(),
+            unwrap: csiq::FtmUnwrapper::new(),
+            pending: PacketBatch::new(),
+            sink,
+        })
+    }
+
+    /// One record, in container order, with its frame features.
+    pub fn push(&mut self, rec: &CsiRecord, fr: Frame, ordinal: i64) -> Result<(), String> {
+        let st = &mut self.st;
+        let block_ns = st.block_ns;
+        let sub_ns = st.sub_ns;
+        let motion_ns = st.motion_ns;
+        st.out.records += 1;
+        let ticks = self.unwrap.push(rec.ftm);
+        let ts = rec.unix_ts_ns as i64;
+        let modulation = rec.phy.map(|p| frame::modulation_label(p.modulation));
+        let cls = class_id(
+            &mut st.out.classes,
+            &mut self.class_cache,
+            Class {
+                ntone: rec.ntone,
+                modulation: modulation.clone(),
+            },
+        );
+        if st.p.window_index && ts != 0 {
+            let key = (cls, ts - ts.rem_euclid(block_ns));
+            match self.windows.get_mut(&key) {
+                None => {
+                    self.windows.insert(key, [ordinal, ordinal, 1]);
+                    self.window_meta.entry(cls).or_insert((rec.nrx, rec.ntx));
+                }
+                Some(span) => {
+                    span[1] = ordinal;
+                    span[2] += 1;
+                }
+            }
+        }
+        let entry = self
+            .census
+            .entry(cls)
+            .or_insert((0, rec.nrx, rec.ntx, Default::default()));
+        entry.0 += 1;
+        if let Some(bw) = rec.bw_antsel.and_then(|b| b.bandwidth.mhz()) {
+            entry.3.insert(bw);
+        }
+        if ts == 0 {
+            return Ok(());
+        }
+        st.first_ns.get_or_insert(ts);
+
+        let amp_scalar = fr.amp_scalar;
+        let phase_scalar = fr.phase_scalar;
+        let (coh_amp, coh_cplx) = (fr.coh_amp, fr.coh_cplx);
+        let mac = &rec.src_mac;
+        let injector = frame::is_injector(mac);
+        let nrx = rec.nrx as usize;
+        let rssi: &[i16] = &rec.rssi[..rec.rssi.len().min(nrx)];
+        let rssi_max = rssi_measured(rssi);
+        let rssi_a = rssi.first().copied().filter(|&v| v != 0);
+        let rssi_b = rssi.get(1).copied().filter(|&v| v != 0);
+
+        // -- the packet row ----------------------------------------------------
+        if self.pending.len() >= st.p.batch_size {
+            st.out.packet_rows += self.pending.len() as u64;
+            self.pending.macs = st.out.macs.clone();
+            self.pending.modulations = st.out.modulations.clone();
+            (self.sink)(std::mem::replace(&mut self.pending, PacketBatch::new()))?;
+        }
+        let mac_id = intern(
+            &mut st.out.macs,
+            &mut self.mac_cache,
+            frame::mac_string(mac),
+        );
+        let mod_id = match &modulation {
+            Some(m) => intern(&mut st.out.modulations, &mut self.mod_cache, m.clone()) as i32,
+            None => -1,
+        };
+        let pb = &mut self.pending;
+        pb.ordinal.push(ordinal);
+        pb.dt_days.push(python_date_days(ts));
+        pb.t_ns.push(ts);
+        pb.ticks.push(ticks as i64);
+        pb.mono_us.push(rec.mono_us.unwrap_or(0) as i64);
+        pb.mono_valid.push(u8::from(rec.mono_us.is_some()));
+        pb.seq.push(rec.seq as i64);
+        pb.smac.push(mac_id);
+        pb.ntone.push(rec.ntone as i32);
+        pb.modulation.push(mod_id);
+        match rec.bw_antsel {
+            Some(b) => {
+                pb.bandwidth_code.push(b.bandwidth.to_code() as i16);
+                pb.antenna_sel.push(b.antenna_sel as i16);
+                pb.bw_valid.push(1);
+            }
+            None => {
+                pb.bandwidth_code.push(0);
+                pb.antenna_sel.push(0);
+                pb.bw_valid.push(0);
+            }
+        }
+        pb.n_chains.push(rec.nrx as i32 * rec.ntx as i32);
+        for (col, valid, v) in [
+            (&mut pb.rssi, &mut pb.rssi_valid, rssi_max),
+            (&mut pb.rssi_a, &mut pb.rssi_a_valid, rssi_a),
+            (&mut pb.rssi_b, &mut pb.rssi_b_valid, rssi_b),
+        ] {
+            col.push(v.unwrap_or(0));
+            valid.push(u8::from(v.is_some()));
+        }
+        match &fr.chain_amp_rms {
+            Some(v) => {
+                pb.chain_rms_values.extend_from_slice(v);
+                pb.chain_rms_valid.push(1);
+            }
+            None => pb.chain_rms_valid.push(0),
+        }
+        pb.chain_rms_offsets.push(pb.chain_rms_values.len() as i32);
+        pb.ratio_amp_db.push(amp_scalar.unwrap_or(0.0));
+        pb.ratio_amp_valid.push(u8::from(amp_scalar.is_some()));
+        pb.ratio_phase_rad.push(phase_scalar.unwrap_or(0.0));
+        pb.ratio_phase_valid.push(u8::from(phase_scalar.is_some()));
+        pb.tone_swapped
+            .push(u8::from(fr.tone_swapped == Some(true)));
+        pb.tone_swapped_valid
+            .push(u8::from(fr.tone_swapped.is_some()));
+
+        // -- orientation (reduction schema 7) -----------------------------------
+        let (mut phase_c, mut amp_c) = (phase_scalar, amp_scalar);
+        let (mut swapped, mut offset) = (false, false);
+        if let (Some(ph), Some(am), true) = (phase_scalar, amp_scalar, injector) {
+            let state = self.inj_orient.entry(cls).or_default();
+            (swapped, offset) = state.step(ph, am);
+            let (pc, ac) = state.corrected(ph, am);
+            phase_c = Some(pc);
+            amp_c = Some(ac);
+        }
+
+        let (Some(amp_db), Some(phase)) = (fr.amp_db.as_ref(), fr.phase.as_ref()) else {
+            return Ok(());
+        };
+        // No warm-up drop (Q25).
+        let origin = *st.origin_ns.get_or_insert(if st.p.utc_origin {
+            ts - ts.rem_euclid(block_ns)
+        } else {
+            ts
+        });
+        let index = (ts - origin).div_euclid(st.block_div);
+        if index > st.newest_index {
+            st.newest_index = index;
+            st.flush(Some(index - OPEN_BLOCKS));
+        }
+        // -- the whole-band scalar path ----------------------------------------
+        let motion_key = (cls, (ts - origin).div_euclid(motion_ns));
+        let scalar_key = (cls, index);
+        if let Some(a) = amp_scalar {
+            let row = st.open_motion.entry(motion_key).or_default();
+            row.amp.push(a);
+            if injector {
+                row.inj_amp.push(a);
+                if let Some(ac) = amp_c {
+                    row.inj_amp_corr.push(ac);
+                }
+            }
+            let scal = st.open_scalars.entry(scalar_key).or_default();
+            scal.amp.push(a);
+            if injector {
+                scal.inj_amp.push(a);
+            }
+        } else {
+            st.open_motion.entry(motion_key).or_default();
+        }
+        if let Some(pc) = phase_c {
+            let sub_index = (ts - origin).div_euclid(sub_ns);
+            let buf = st.open_subs.entry((cls, sub_index)).or_default();
+            buf.t_ns.push(ts);
+            buf.phase.push(pc);
+            if injector {
+                buf.inj_t_ns.push(ts);
+                buf.inj_phase.push(pc);
+            }
+            if sub_index > st.newest_sub {
+                st.newest_sub = sub_index;
+                st.close_subs(Some(sub_index - OPEN_SUBWINDOWS));
+            }
+        }
+        {
+            let row = st.open_motion.entry(motion_key).or_default();
+            row.n_packets += 1;
+            if injector {
+                row.inj_n_packets += 1;
+                if let Some(r) = rssi_max {
+                    row.inj_rssi.push(r as f64);
+                }
+                if let (Some(a), Some(b)) = (rssi_a, rssi_b) {
+                    row.inj_dab.push((a - b) as f64);
+                }
+                if let Some(a) = rssi_a.filter(|&a| a != RSSI_NO_MEASUREMENT) {
+                    row.inj_rssi_a.push(a as f64);
+                }
+                if let Some(b) = rssi_b.filter(|&b| b != RSSI_NO_MEASUREMENT) {
+                    row.inj_rssi_b.push(b as f64);
+                }
+                if let Some(v) = coh_amp {
+                    row.inj_coh_amp.push(v);
+                }
+                if let Some(v) = coh_cplx {
+                    row.inj_coh_cplx.push(v);
+                }
+                if let (Some(ph), Some(am)) = (phase_c, amp_c) {
+                    row.inj_c2_sum += (2.0 * ph).cos();
+                    row.inj_n_phase += 1;
+                    let last = self.inj_prev.insert(cls, (ph, am));
+                    if let Some((p0, a0)) = last {
+                        row.inj_n_steps += 1;
+                        row.inj_n_swaps += usize::from(swapped);
+                        row.inj_n_offsets += usize::from(offset);
+                        row.inj_dphi_sum += np::wrap(ph - p0).abs();
+                        row.inj_damp_sum += (am - a0).abs();
+                    }
+                }
+            }
+        }
+        if injector {
+            st.open_scalars.entry(scalar_key).or_default().inj_n_packets += 1;
+        }
+
+        let ntone = rec.ntone as usize;
+        let n_groups = st.p.n_groups;
+        let groups = st
+            .groups_for
+            .entry(ntone)
+            .or_insert_with(|| frame::tone_groups(ntone, n_groups))
+            .clone();
+        for (g, &(lo, hi)) in groups.iter().enumerate() {
+            let buf = st.open_blocks.entry((cls, g, index)).or_default();
+            buf.amp_db.extend_from_slice(&amp_db[lo..hi]);
+            buf.phase.extend_from_slice(&phase[lo..hi]);
+            if let Some(pp) = fr.group_medians.get(g).copied().flatten() {
+                buf.per_packet.push(pp);
+            }
+            buf.n_packets += 1;
+        }
+        Ok(())
+    }
+
+    /// Close every open window and return the reduction.
+    pub fn finish(mut self, truncation: Option<String>) -> Result<Reduction, String> {
+        self.st.out.truncation = truncation;
+        self.st.flush(None);
+        if !self.pending.is_empty() {
+            self.st.out.packet_rows += self.pending.len() as u64;
+            self.pending.macs = self.st.out.macs.clone();
+            self.pending.modulations = self.st.out.modulations.clone();
+            (self.sink)(std::mem::replace(&mut self.pending, PacketBatch::new()))?;
+        }
+        let mut st = self.st;
+        for (cls, (n, nrx, ntx, bws)) in self.census {
+            st.out.census.push(CensusOut {
+                class: cls,
+                n_records: n,
+                n_rx: nrx,
+                n_tx: ntx,
+                bandwidth_mhz: bws.into_iter().collect(),
+            });
+        }
+        let classes = st.out.classes.clone();
+        st.out
+            .motion
+            .sort_by(|a, b| (&classes[a.class], a.start_ns).cmp(&(&classes[b.class], b.start_ns)));
+        if st.p.window_index {
+            let mut rows: Vec<WindowOut> = self
+                .windows
+                .into_iter()
+                .map(|((cls, start), [first, last, count])| {
+                    let (n_rx, n_tx) = self.window_meta[&cls];
+                    WindowOut {
+                        class: cls,
+                        n_rx,
+                        n_tx,
+                        window_start_ns: start,
+                        first_ordinal: first,
+                        last_ordinal: last,
+                        n_frames: count,
+                    }
+                })
+                .collect();
+            rows.sort_by(|a, b| {
+                (&classes[a.class], a.window_start_ns).cmp(&(&classes[b.class], b.window_start_ns))
+            });
+            st.out.windows = rows;
+        }
+        Ok(st.out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rssi_counts_only_chains_that_measured() {
+        assert_eq!(rssi_measured(&[-60, 0]), Some(-60));
+        assert_eq!(rssi_measured(&[0, -127]), None);
+        assert_eq!(rssi_measured(&[-127, -71]), Some(-71));
+        assert_eq!(rssi_measured(&[]), None);
+    }
 
     #[test]
     fn python_dates_round_to_the_microsecond_first() {

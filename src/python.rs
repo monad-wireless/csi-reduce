@@ -64,6 +64,7 @@ fn batch_dict<'py>(py: Python<'py>, b: &PacketBatch) -> PyResult<Bound<'py, PyDi
     d.set_item("ratio_phase_valid", u8s(&b.ratio_phase_valid))?;
     d.set_item("tone_swapped", u8s(&b.tone_swapped))?;
     d.set_item("tone_swapped_valid", u8s(&b.tone_swapped_valid))?;
+    d.set_item("ordinal", i64s(&b.ordinal))?;
     d.set_item("macs", PyList::new(py, &b.macs)?)?;
     d.set_item("modulations", PyList::new(py, &b.modulations)?)?;
     Ok(d)
@@ -233,6 +234,155 @@ fn reduce_segment<'py>(
     }
 }
 
+/// IP-185 stage `frames`: write one capture unit's records as Parquet parts.
+///
+/// `unit` carries `session_id` (str), `segment_index` (int or None),
+/// `segment_key` (int) and `fallback_dt_days` (int, days since 1970-01-01).
+/// Returns the manifest: `frames_version`, `records`, `truncation`, `parts`
+/// (`path`, `dt`, `rows`, `t_ns_min`, `t_ns_max`, `zero_t_rows`) and `links`
+/// (`smac`, `ntone`, `nrx`, `ntx`, `frames`, `t_ns_min`, `t_ns_max`).
+/// `monad_knowledge.lake.frames` is the caller; the GIL is released while it runs.
+#[pyfunction]
+#[pyo3(signature = (path, kind, unit, out_dir))]
+fn frames_unit<'py>(
+    py: Python<'py>,
+    path: &str,
+    kind: &str,
+    unit: &Bound<'py, PyDict>,
+    out_dir: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let key = unit_key(unit)?;
+    let kind = Kind::parse(kind).map_err(PyValueError::new_err)?;
+    let (src, dst) = (
+        Path::new(path).to_path_buf(),
+        Path::new(out_dir).to_path_buf(),
+    );
+    let out = py
+        .allow_threads(|| crate::frames::frames_unit(&src, kind, &key, &dst))
+        .map_err(PyValueError::new_err)?;
+    manifest_dict(py, &out)
+}
+
+fn unit_key(unit: &Bound<'_, PyDict>) -> PyResult<crate::frames::UnitKey> {
+    Ok(crate::frames::UnitKey {
+        session_id: get(unit, "session_id")?,
+        segment_index: get(unit, "segment_index")?,
+        segment_key: get(unit, "segment_key")?,
+        fallback_dt_days: get(unit, "fallback_dt_days")?,
+    })
+}
+
+/// IP-185 one pass per unit (Q13): the frames parts, then `packets`, `blocks`
+/// and `motion` from the same rows with the IP-185 rules (`rows.rs`).
+///
+/// `unit` as for `frames_unit`. `params` as for `reduce_segment` without
+/// `warmup_seconds` (IP-185 drops no warm-up). `packet_sink` gets one dict of
+/// column buffers per batch, with an `ordinal` buffer. Returns `frames` (the
+/// manifest) and `reduction` (the dict `reduce_segment` returns).
+#[pyfunction]
+#[pyo3(signature = (path, kind, unit, out_dir, params, packet_sink))]
+fn decode_unit<'py>(
+    py: Python<'py>,
+    path: &str,
+    kind: &str,
+    unit: &Bound<'py, PyDict>,
+    out_dir: &str,
+    params: &Bound<'py, PyDict>,
+    packet_sink: Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let key = unit_key(unit)?;
+    let origin: String = get(params, "origin_policy")?;
+    let p = Params {
+        block_seconds: get(params, "block_seconds")?,
+        n_groups: get(params, "n_groups")?,
+        warmup_seconds: 0.0,
+        min_packets: get(params, "min_packets")?,
+        batch_size: get(params, "batch_size")?,
+        motion_seconds: get(params, "motion_seconds")?,
+        utc_origin: match origin.as_str() {
+            "segment" => false,
+            "utc" => true,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "origin_policy must be 'segment' or 'utc', not {other:?}"
+                )))
+            }
+        },
+        window_index: get(params, "window_index")?,
+        segment_index: key.segment_index.map(i64::from),
+    };
+    let kind = Kind::parse(kind).map_err(PyValueError::new_err)?;
+    let mut sink_err: Option<PyErr> = None;
+    let result = crate::frames::unit_pass(
+        Path::new(path),
+        kind,
+        &key,
+        Path::new(out_dir),
+        p,
+        |batch| {
+            let call = batch_dict(py, &batch).and_then(|d| packet_sink.call1((d,)).map(|_| ()));
+            call.map_err(|e| {
+                let msg = e.to_string();
+                sink_err = Some(e);
+                msg
+            })
+        },
+    );
+    match result {
+        Ok((frames, reduction)) => {
+            let d = PyDict::new(py);
+            d.set_item("frames", manifest_dict(py, &frames)?)?;
+            d.set_item("reduction", result_dict(py, &reduction)?)?;
+            Ok(d)
+        }
+        Err(msg) => Err(sink_err
+            .take()
+            .unwrap_or_else(|| PyValueError::new_err(msg))),
+    }
+}
+
+fn manifest_dict<'py>(
+    py: Python<'py>,
+    out: &crate::frames::FramesOut,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("frames_version", out.frames_version)?;
+    d.set_item("records", out.records)?;
+    d.set_item("truncation", out.truncation.clone())?;
+    let parts = PyList::empty(py);
+    for p in &out.parts {
+        let e = PyDict::new(py);
+        e.set_item("path", p.path.to_string_lossy().to_string())?;
+        e.set_item("dt", &p.dt)?;
+        e.set_item("rows", p.rows)?;
+        e.set_item("t_ns_min", p.t_ns_min)?;
+        e.set_item("t_ns_max", p.t_ns_max)?;
+        e.set_item("zero_t_rows", p.zero_t_rows)?;
+        parts.append(e)?;
+    }
+    let links = PyList::empty(py);
+    for l in &out.links {
+        let e = PyDict::new(py);
+        e.set_item("smac", &l.smac)?;
+        e.set_item("ntone", l.ntone)?;
+        e.set_item("nrx", l.nrx)?;
+        e.set_item("ntx", l.ntx)?;
+        e.set_item("frames", l.frames)?;
+        e.set_item("t_ns_min", l.t_ns_min)?;
+        e.set_item("t_ns_max", l.t_ns_max)?;
+        links.append(e)?;
+    }
+    d.set_item("parts", parts)?;
+    d.set_item("links", links)?;
+    Ok(d)
+}
+
+/// The version of the `csi_frames` row (IP-185).
+#[pyfunction]
+fn frames_version() -> &'static str {
+    crate::frames::FRAMES_VERSION
+}
+
 /// The reducer's semantic version (part of the lake's feature specification).
 #[pyfunction]
 fn version() -> &'static str {
@@ -250,6 +400,9 @@ fn csi_reduce(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reduce_segment, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(reduction_schema, m)?)?;
+    m.add_function(wrap_pyfunction!(frames_unit, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_unit, m)?)?;
+    m.add_function(wrap_pyfunction!(frames_version, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

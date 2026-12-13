@@ -21,9 +21,17 @@ python = ["dep:pyo3"]
 [dependencies]
 # The format reader, pinned to one csid commit. The reducer's meaning depends on
 # what the reader hands it, so a reader change is a deliberate bump here.
-csiq = { git = "https://github.com/Sibyx/csid", rev = "635ec86b6c732a06f4fc9f9a0963f161608a5b52" }
+#
+# f252ba0c (csid 0.10.0, 2026-12-13) for IP-185: the reader keeps the sensing
+# label (TLV 0x30), the node-state TLVs and, on the raw path, the driver header.
+# The frames table stores all three.
+csiq = { git = "https://github.com/Sibyx/csid", rev = "f252ba0cde0a14ca17717faf72c606d54cc7c2f9" }
 indexmap = "2"
 zstd = "0.13"
+# IP-185 `frames`: the full CSIQ record of a capture unit written as Parquet.
+arrow-array = "60"
+arrow-schema = "60"
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 pyo3 = { version = "0.23", features = ["abi3-py310"], optional = true }
 
 [dev-dependencies]

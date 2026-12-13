@@ -46,6 +46,7 @@ fn injector_record(i: u64) -> CsiRecord {
         mono_us: Some(i * 4000),
         vendor_hdr: None,
         node: NodeState::default(),
+        sensing: None,
         seq: (i % 256) as u8,
         nrx: 2,
         ntx: 1,

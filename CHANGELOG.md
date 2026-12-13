@@ -1,5 +1,39 @@
 # Changelog
 
+## reducer version 3, IP-185 slice 2a (2026-12-13)
+
+- `RowReducer` (`reduce.rs`): the per-record loop of `reduce_segment` as a
+  push API, with the IP-185 rules: `rssi` is the largest chain that measured
+  (0 and -127 left out), and no warm-up drop. `reduce_segment` is unchanged.
+- `rows.rs`: frame features per 10 s UTC window instead of per 4,096 records;
+  `reduce_rows` feeds the rows in container order.
+- `frames::unit_pass` and Python `decode_unit`: one parse writes the frames
+  parts and reduces the same rows. Packet batches carry an `ordinal` buffer.
+- `lib.rs` names the existing parity test, `tests/lake/test_native_reducer.py`.
+
+## frames version 1 (2026-12-13, monad-knowledge IP-185 slice 1)
+
+- New `frames_unit(path, kind, unit, out_dir)`: every record of one capture
+  unit, verbatim, as Parquet parts (one per UTC day, sorted by `t_ns` then
+  ordinal, row groups of 16,384, zstd 9, a Bloom filter on `smac`). Returns a
+  manifest of the parts and of the unit's links. `frames_version()` names the
+  row format. Rust: `csi_reduce::frames`.
+- `source::Records::open_keeping_header`: a `capture.raw` record keeps its
+  driver header. Used by `frames_unit` only; `reduce_segment` opens as before.
+- `csi_reduce::fixtures` and `examples/write_fixtures.rs` write small synthetic
+  units with every special record shape (zero timestamp, sensing label,
+  node-state tick, four chains, RSSI 0, all-zero I/Q, driver header).
+- `csiq` pinned to csid `f252ba0c` (0.10.0), which reads the sensing label.
+  The reader diff (635ec86..f252ba0c) adds the label and changes comments; no
+  field `reduce_segment` reads changes, and the four synthetic reducer tests
+  pass at the new pin.
+- `REDUCER_VERSION` 2 -> 3 (IP-185 Q13a). A reader change is a deliberate bump,
+  and the bump makes the running decoder (`reducer = "native-2"`) refuse this
+  build at its preflight if it is ever installed at `/opt/csi-reduce/current`.
+  Install it beside the current build until the IP-185 switch.
+- New dependencies: `arrow-array`, `arrow-schema`, `parquet` 60 (zstd only).
+  `parquet` brings `zstd` 0.14 beside this crate's 0.13.
+
 ## reducer version 2 (2026-10-31)
 
 - `motion` gains four injector-scoped columns: the inter-antenna coherence
