@@ -1,27 +1,31 @@
-//! Time one unit pass with and without the 2b link statistics on a synthetic
-//! 30-minute unit at 250 frames/s (450,000 records, one link).
+//! Time one unit pass with and without the link statistics on two synthetic
+//! 30-minute units of one link each: 52 tones at 250 frames/s (450,000
+//! records), and 996 tones at 100 frames/s (180,000 records).
 //!
-//!     cargo run --release --example time_unit_pass -- <scratch dir>
+//!     cargo run --release --example time_unit_pass -- <scratch dir> [52|996]
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use csi_reduce::fixtures::write_tone_container;
+use csi_reduce::fixtures::{write_tone_container, write_wide_container};
 use csi_reduce::frames::{unit_pass_links, UnitKey};
 use csi_reduce::links::LinkUnit;
 use csi_reduce::reduce::Params;
 use csi_reduce::source::Kind;
 
 fn main() -> Result<(), String> {
-    let dir = PathBuf::from(
-        std::env::args()
-            .nth(1)
-            .expect("usage: time_unit_pass <dir>"),
-    );
+    let mut args = std::env::args().skip(1);
+    let dir = PathBuf::from(args.next().expect("usage: time_unit_pass <dir> [52|996]"));
+    let which = args.next().unwrap_or_else(|| "52".into());
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let src = dir.join("unit-30min.csiq.zst");
+    let src = dir.join(format!("unit-30min-{which}.csiq.zst"));
     if !src.exists() {
-        write_tone_container(&src, 450_000, true).map_err(|e| e.to_string())?;
+        match which.as_str() {
+            "52" => write_tone_container(&src, 450_000, true),
+            "996" => write_wide_container(&src, 180_000, 996, 10_000_000),
+            other => panic!("unknown unit {other}"),
+        }
+        .map_err(|e| e.to_string())?;
     }
     let key = UnitKey {
         session_id: "timing".into(),
@@ -60,7 +64,7 @@ fn main() -> Result<(), String> {
             |_| Ok(()),
         )?;
         println!(
-            "links={with_links}: {:.1} s, {} records, {} motion rows, link files {:?}",
+            "{which} tones, links={with_links}: {:.1} s, {} records, {} motion rows, link files {:?}",
             start.elapsed().as_secs_f64(),
             frames.records,
             red.motion.len(),

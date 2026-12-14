@@ -151,6 +151,49 @@ pub fn tone_record(i: u64) -> CsiRecord {
     }
 }
 
+/// Record `i` of a wide tone stream for timing: `ntone` tones, 2 chains, HE,
+/// one record every `step_ns`, the 30 Hz tone on chain 0 and a small
+/// per-frame scatter so the share has something to measure.
+pub fn wide_tone_record(i: u64, ntone: u16, step_ns: u64) -> CsiRecord {
+    let n = ntone as usize;
+    let t = i as f64 * step_ns as f64 / 1e9;
+    let mut iq = Vec::with_capacity(4 * n);
+    for chain in 0..2 {
+        for tone in 0..n {
+            let jitter = 0.05 * ((i as f64 * 1.3 + tone as f64 * 0.7).sin());
+            let phase = 0.003 * tone as f64
+                + if chain == 0 {
+                    0.8 * (2.0 * std::f64::consts::PI * TONE_HZ * t).sin()
+                } else {
+                    0.0
+                }
+                + jitter;
+            let amp = 600.0 + 40.0 * chain as f64 + 50.0 * (tone as f64 * 0.05).sin();
+            iq.push((amp * phase.sin()) as i16);
+            iq.push((amp * phase.cos()) as i16);
+        }
+    }
+    let mut r = tone_record(i);
+    r.unix_ts_ns = START_NS + 1_000_000_000 + i * step_ns;
+    r.ntone = ntone;
+    r.phy = Some(PhyLabel {
+        modulation: Modulation::He,
+        mcs: 0,
+        nss: 1,
+    });
+    r.iq = iq;
+    r
+}
+
+/// Write [wide_tone_record] `0..n` as a zstd CSIQ container at `path`.
+pub fn write_wide_container(path: &Path, n: u64, ntone: u16, step_ns: u64) -> std::io::Result<()> {
+    write_records(
+        path,
+        (0..n).map(|i| wide_tone_record(i, ntone, step_ns)),
+        true,
+    )
+}
+
 /// Write records `0..n` as a CSIQ container at `path` (zstd when `zst`).
 pub fn write_container(path: &Path, n: u64, zst: bool) -> std::io::Result<()> {
     write_records(path, (0..n).map(record), zst)

@@ -412,13 +412,192 @@ pub fn unit_pass_links(
     let features = crate::rows::features(&rows, params.n_groups);
     let files = match links {
         Some(u) => {
-            let stats = crate::links::link_stats(&rows, &features);
+            // The share is not computed here (IP-185 Q73): the share pass fills it.
+            let stats = crate::links::link_stats(&rows, &features, false);
             crate::links::write_link_files(&stats, u, &out_dir.join("links"))?
         }
         None => Vec::new(),
     };
     let reduction = crate::rows::reduce_with(&rows, features, params, truncation, sink)?;
     Ok((frames, reduction, files))
+}
+
+/// IP-185 Q73, the share pass: rebuild a unit's rows from its `csi_frames`
+/// parts, compute the 5 s and 30 s link tables WITH the share, write them to
+/// `out_dir`. The same rows and the same code as the unit pass give the same
+/// non-share columns, so the caller replaces the unit's rows of both tables.
+pub fn share_pass(
+    parts: &[PathBuf],
+    n_groups: usize,
+    u: &crate::links::LinkUnit,
+    out_dir: &Path,
+) -> Result<Vec<LinkFile>, String> {
+    let rows = read_parts(parts)?;
+    let features = crate::rows::features(&rows, n_groups);
+    let stats = crate::links::link_stats(&rows, &features, true);
+    crate::links::write_share_files(&stats, u, out_dir)
+}
+
+fn modulation_of(label: &str) -> csiq::Modulation {
+    use csiq::Modulation as M;
+    match label {
+        "cck" => M::Cck,
+        "legacy_ofdm" => M::LegacyOfdm,
+        "ht" => M::Ht,
+        "vht" => M::Vht,
+        "he" => M::He,
+        "eht" => M::Eht,
+        other => M::Unknown(
+            other
+                .trim_start_matches("unknown(")
+                .trim_end_matches(')')
+                .parse()
+                .unwrap_or(0),
+        ),
+    }
+}
+
+fn mac_of(s: &str) -> Result<[u8; 6], String> {
+    let mut out = [0u8; 6];
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 6 {
+        return Err(format!("bad smac {s:?}"));
+    }
+    for (o, p) in out.iter_mut().zip(parts) {
+        *o = u8::from_str_radix(p, 16).map_err(|e| format!("bad smac {s:?}: {e}"))?;
+    }
+    Ok(out)
+}
+
+/// Every row of a unit from its parts, in container order (by `ordinal`).
+pub fn read_parts(parts: &[PathBuf]) -> Result<Vec<Row>, String> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{
+        Int16Type, Int32Type, Int64Type, UInt16Type, UInt32Type, UInt64Type, UInt8Type,
+    };
+    use arrow_array::Array;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let mut rows = Vec::new();
+    for path in parts {
+        let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .build()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        for batch in reader {
+            let b = batch.map_err(|e| format!("{}: {e}", path.display()))?;
+            let col = |n: &str| {
+                b.column_by_name(n)
+                    .cloned()
+                    .ok_or_else(|| format!("{}: no column {n}", path.display()))
+            };
+            let (ordinal, t_ns, ftm, ftm_raw) =
+                (col("ordinal")?, col("t_ns")?, col("ftm")?, col("ftm_raw")?);
+            let (us, mono, seq, rnf) = (col("us")?, col("mono_us")?, col("seq")?, col("rnf")?);
+            let (modulation, mcs, nss) = (col("modulation")?, col("mcs")?, col("nss")?);
+            let (bw, ant) = (col("bandwidth_code")?, col("antenna_sel")?);
+            let (channel, width, smac) = (col("channel")?, col("width")?, col("smac")?);
+            let (ntone, nrx, ntx) = (col("ntone")?, col("nrx")?, col("ntx")?);
+            let (rssi, iq, hdr) = (col("rssi_chains")?, col("iq")?, col("vendor_hdr")?);
+            let (sk, ss, si, so, sp) = (
+                col("sensing_kind")?,
+                col("sensing_setup_id")?,
+                col("sensing_instance_id")?,
+                col("sensing_offset_us")?,
+                col("sensing_peer_tx_unix_ns")?,
+            );
+            let (nt, nth, nsp, nl, nn) = (
+                col("node_temp_mc")?,
+                col("node_throttle")?,
+                col("node_spool_free")?,
+                col("node_load_m")?,
+                col("node_nic_temp_c")?,
+            );
+            let opt_u8 = |a: &ArrayRef, i: usize| {
+                (!a.is_null(i)).then(|| a.as_primitive::<UInt8Type>().value(i))
+            };
+            let opt_u32 = |a: &ArrayRef, i: usize| {
+                (!a.is_null(i)).then(|| a.as_primitive::<UInt32Type>().value(i))
+            };
+            let opt_u64 = |a: &ArrayRef, i: usize| {
+                (!a.is_null(i)).then(|| a.as_primitive::<UInt64Type>().value(i))
+            };
+            let opt_i32 = |a: &ArrayRef, i: usize| {
+                (!a.is_null(i)).then(|| a.as_primitive::<Int32Type>().value(i))
+            };
+            let opt_i16 = |a: &ArrayRef, i: usize| {
+                (!a.is_null(i)).then(|| a.as_primitive::<Int16Type>().value(i))
+            };
+            for i in 0..b.num_rows() {
+                let phy = (!modulation.is_null(i)).then(|| csiq::PhyLabel {
+                    modulation: modulation_of(modulation.as_string::<i32>().value(i)),
+                    mcs: opt_u8(&mcs, i).unwrap_or(0),
+                    nss: opt_u8(&nss, i).unwrap_or(0),
+                });
+                let bw_antsel = opt_i16(&bw, i).map(|c| csiq::record::BwAntsel {
+                    bandwidth: csiq::record::Bandwidth::from_code(c as u8),
+                    antenna_sel: opt_i16(&ant, i).unwrap_or(0) as u8,
+                });
+                let sensing = opt_u8(&sk, i).map(|kind| csiq::SensingLabel {
+                    kind,
+                    setup_id: if ss.is_null(i) {
+                        0
+                    } else {
+                        ss.as_primitive::<UInt16Type>().value(i)
+                    },
+                    instance_id: opt_u64(&si, i).unwrap_or(0),
+                    offset_us: opt_i32(&so, i).unwrap_or(0),
+                    peer_tx_unix_ns: opt_u64(&sp, i).unwrap_or(0),
+                });
+                let rec = CsiRecord {
+                    ftm: ftm_raw.as_primitive::<UInt32Type>().value(i),
+                    us: us.as_primitive::<UInt32Type>().value(i),
+                    unix_ts_ns: t_ns.as_primitive::<Int64Type>().value(i) as u64,
+                    rnf: rnf.as_primitive::<UInt32Type>().value(i),
+                    phy,
+                    bw_antsel,
+                    mono_us: opt_u64(&mono, i),
+                    vendor_hdr: (!hdr.is_null(i)).then(|| hdr.as_binary::<i32>().value(i).to_vec()),
+                    node: csiq::record::NodeState {
+                        temp_mc: opt_i32(&nt, i),
+                        throttle_flags: opt_u32(&nth, i),
+                        spool_free_bytes: opt_u64(&nsp, i),
+                        load_m: opt_u32(&nl, i),
+                        nic_temp_c: opt_i32(&nn, i),
+                    },
+                    sensing,
+                    seq: seq.as_primitive::<UInt8Type>().value(i),
+                    nrx: nrx.as_primitive::<UInt8Type>().value(i),
+                    ntx: ntx.as_primitive::<UInt8Type>().value(i),
+                    ntone: ntone.as_primitive::<UInt16Type>().value(i),
+                    rssi: rssi
+                        .as_list::<i32>()
+                        .value(i)
+                        .as_primitive::<Int16Type>()
+                        .values()
+                        .to_vec(),
+                    src_mac: mac_of(smac.as_string::<i32>().value(i))?,
+                    channel: channel.as_primitive::<UInt32Type>().value(i),
+                    width: csiq::Width::from_code(width.as_primitive::<UInt16Type>().value(i)),
+                    iq: iq
+                        .as_list::<i32>()
+                        .value(i)
+                        .as_primitive::<Int16Type>()
+                        .values()
+                        .to_vec(),
+                };
+                rows.push(Row {
+                    ordinal: ordinal.as_primitive::<Int64Type>().value(i),
+                    t_ns: rec.unix_ts_ns as i64,
+                    ftm: ftm.as_primitive::<Int64Type>().value(i),
+                    rec,
+                });
+            }
+        }
+    }
+    rows.sort_by_key(|r| r.ordinal);
+    Ok(rows)
 }
 
 /// Every record of a capture in container order, and the reader's truncation note.

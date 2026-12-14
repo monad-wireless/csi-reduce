@@ -139,8 +139,13 @@ pub fn periodogram<const S: usize>(
 
 // ── The link statistics ─────────────────────────────────────────────────────
 
-/// The grains of 2b (Q21b). 5 s holds the share and arrives with 2c.
-pub const GRAINS_2B: [i64; 2] = [2, 30];
+/// The grains of the link tables (Q21b): 2 s ratio statistics and spectrum,
+/// 5 s share, 30 s everything.
+pub const GRAINS: [i64; 3] = [2, 5, 30];
+/// Grains with a periodogram table (Q36).
+pub const SPECTRUM_GRAINS: [i64; 2] = [2, 30];
+/// Grains with the incoherent share (2c).
+pub const SHARE_GRAINS: [i64; 2] = [5, 30];
 /// `csi.motion.profile`'s floor: a window of fewer ratio frames has no profile row.
 pub const PROFILE_MIN_FRAMES: usize = 32;
 /// The old band columns: `reduce::MOTION_MIN_PACKETS` and 0.25 s sub-windows.
@@ -166,10 +171,14 @@ pub struct LinkUnit {
 
 /// One frame of a link, prepared once.
 struct LinkFrame {
+    /// Index into the unit's rows: the share reads the frame's CSI from there.
+    idx: usize,
     t_ns: i64,
     sounding: bool,
     /// Q66 per frame and per chain.
     rssi: Option<f64>,
+    rssi_a: Option<f64>,
+    rssi_b: Option<f64>,
     dab: Option<f64>,
     /// The quotient scalars as read (`packets.ratio_amp_db`) and corrected (schema 7).
     amp: Option<f64>,
@@ -332,6 +341,9 @@ pub struct LinkRow {
     pub window_seconds: i64,
     pub n_frames: usize,
     pub n_ratio: usize,
+    /// The link's chain count, and its frames in this window with another count.
+    pub nchain: usize,
+    pub n_other_geometry: usize,
     pub fs_hz: f64,
     pub rssi_mean: Option<f64>,
     pub rssi_sd: Option<f64>,
@@ -350,6 +362,18 @@ pub struct LinkRow {
     pub dphi_mean: Option<f64>,
     pub damp_mean: Option<f64>,
     pub c2_mean: Option<f64>,
+    // 5 s and 30 s: the incoherent share (2c).
+    /// Mean of chain A and of chain B over the frames whose chain measured (Q66).
+    pub rssi_a_mean: Option<f64>,
+    pub rssi_b_mean: Option<f64>,
+    /// Frames with whole CSI that the share was tried on; NULL below the floor.
+    pub n_share_frames: Option<usize>,
+    pub n_kept: Option<usize>,
+    pub state_share: Option<f64>,
+    pub noise_share: Option<f64>,
+    pub swap_share: Option<f64>,
+    pub incoherent_share: Option<f64>,
+    pub scattered_power: Option<f64>,
 }
 
 /// One periodogram row.
@@ -376,22 +400,71 @@ pub struct LinkStats {
 
 type LinkKey = (String, u16, Option<String>);
 
+fn link_key(rec: &csiq::CsiRecord) -> LinkKey {
+    (
+        frame::mac_string(&rec.src_mac),
+        rec.ntone,
+        rec.phy.map(|p| frame::modulation_label(p.modulation)),
+    )
+}
+
+/// The frames of one link and what was set aside.
+struct Link {
+    /// `nrx·ntx` of every kept frame: the link's most common count over the
+    /// unit, the first seen on a tie (`csi.model.tensor_from_records`).
+    nchain: usize,
+    frames: Vec<LinkFrame>,
+    /// Times of the frames dropped for another chain count.
+    dropped: Vec<i64>,
+}
+
 /// Prepare every frame of every link, in container order (the delivery order
 /// the orientation state needs, Q69: one state per link).
-fn prepare(rows: &[Row], features: &[Frame]) -> BTreeMap<LinkKey, Vec<LinkFrame>> {
-    let mut out: BTreeMap<LinkKey, Vec<LinkFrame>> = BTreeMap::new();
+///
+/// A link keeps one chain count (IP-185, 2026-12-14): the reference statistics
+/// stack frames as `[frame, chain, tone]` and pair chains 0 and 1, which is
+/// only meaningful when every frame has the same chains.
+fn prepare(rows: &[Row], features: &[Frame]) -> BTreeMap<LinkKey, Link> {
+    let mut counts: BTreeMap<LinkKey, Vec<(usize, usize)>> = BTreeMap::new();
+    for row in rows.iter().filter(|r| r.t_ns != 0) {
+        let c = row.rec.nrx as usize * row.rec.ntx as usize;
+        let seen = counts.entry(link_key(&row.rec)).or_default();
+        match seen.iter_mut().find(|(n, _)| *n == c) {
+            Some(e) => e.1 += 1,
+            None => seen.push((c, 1)),
+        }
+    }
+    let mut out: BTreeMap<LinkKey, Link> = counts
+        .into_iter()
+        .map(|(k, seen)| {
+            // `max(hist, key=hist.get)`: the first of the largest in insertion order.
+            let mut best = seen[0];
+            for &e in &seen[1..] {
+                if e.1 > best.1 {
+                    best = e;
+                }
+            }
+            let link = Link {
+                nchain: best.0,
+                frames: Vec::new(),
+                dropped: Vec::new(),
+            };
+            (k, link)
+        })
+        .collect();
     let mut orient: BTreeMap<LinkKey, Orientation> = BTreeMap::new();
     let mut prev: BTreeMap<LinkKey, (f64, f64)> = BTreeMap::new();
-    for (row, fr) in rows.iter().zip(features) {
+    for (idx, (row, fr)) in rows.iter().zip(features).enumerate() {
         if row.t_ns == 0 {
             continue;
         }
         let rec = &row.rec;
-        let key: LinkKey = (
-            frame::mac_string(&rec.src_mac),
-            rec.ntone,
-            rec.phy.map(|p| frame::modulation_label(p.modulation)),
-        );
+        let key = link_key(rec);
+        let link = out.get_mut(&key).expect("counted in the first pass");
+        if rec.nrx as usize * rec.ntx as usize != link.nchain {
+            link.dropped.push(row.t_ns);
+            continue;
+        }
         let nrx = rec.nrx as usize;
         let rssi = &rec.rssi[..rec.rssi.len().min(nrx)];
         let a = rssi.first().copied().and_then(measured);
@@ -406,10 +479,13 @@ fn prepare(rows: &[Row], features: &[Frame]) -> BTreeMap<LinkKey, Vec<LinkFrame>
                 step = Some((np::wrap(pc - p0).abs(), (ac - a0).abs()));
             }
         }
-        out.entry(key).or_default().push(LinkFrame {
+        link.frames.push(LinkFrame {
+            idx,
             t_ns: row.t_ns,
             sounding: matches!(rec.sensing.map(|s| s.kind), Some(3) | Some(4)),
             rssi: rssi_measured(rssi).map(f64::from),
+            rssi_a: a,
+            rssi_b: b,
             dab: a.zip(b).map(|(a, b)| a - b),
             amp: fr.amp_scalar,
             corrected,
@@ -434,14 +510,19 @@ fn window_row(
     let dab: Vec<f64> = frames.iter().filter_map(|f| f.dab).collect();
     let amp: Vec<f64> = frames.iter().filter_map(|f| f.amp).collect();
     let with_product: Vec<&&LinkFrame> = frames.iter().filter(|f| f.product.is_some()).collect();
-    let (mad, dop) = profile(
-        &with_product.iter().map(|f| f.t_ns).collect::<Vec<_>>(),
-        &with_product
-            .iter()
-            .map(|f| f.product.unwrap())
-            .collect::<Vec<_>>(),
-        fs,
-    );
+    // The 5 s grain carries no profile statistics (Q21b): not computed there.
+    let (mad, dop) = if grain_bit(w) & (G2 | G30) == 0 {
+        (None, None)
+    } else {
+        profile(
+            &with_product.iter().map(|f| f.t_ns).collect::<Vec<_>>(),
+            &with_product
+                .iter()
+                .map(|f| f.product.unwrap())
+                .collect::<Vec<_>>(),
+            fs,
+        )
+    };
     let mut row = LinkRow {
         smac: key.0.clone(),
         ntone: key.1,
@@ -547,33 +628,98 @@ fn window_spectrum(
     })
 }
 
-/// The 2b statistics of one unit: every link, both scopes, the 2 s and 30 s grains.
-pub fn link_stats(rows: &[Row], features: &[Frame]) -> LinkStats {
+/// The share columns of one window (2c): `frames` in time order, one chain count.
+fn share_of(rows: &[Row], frames: &[&LinkFrame], nchain: usize, row: &mut LinkRow) {
+    let ntone = row.ntone as usize;
+    let (keep, k) = crate::share::tone_axis(ntone);
+    // Frames with whole CSI only; each is paired with the next of these (the study's h[a:b-1], h[a+1:b]).
+    let csi: Vec<crate::share::FrameCsi> = frames
+        .iter()
+        .filter_map(|f| {
+            let rec = &rows[f.idx].rec;
+            if nchain < 2 || rec.iq.len() != 2 * ntone * nchain {
+                return None;
+            }
+            Some(
+                (0..nchain)
+                    .map(|c| {
+                        keep.iter()
+                            .map(|&t| {
+                                let i = 2 * (c * ntone + t);
+                                (rec.iq[i + 1] as f32, rec.iq[i] as f32)
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    if csi.len() < crate::share::SHARE_MIN_FRAMES {
+        return;
+    }
+    row.n_share_frames = Some(csi.len());
+    let s = crate::share::incoherent_share(&csi, &k);
+    row.n_kept = Some(s.n_kept);
+    row.state_share = s.state_share;
+    row.noise_share = s.noise_share;
+    row.swap_share = s.swap_share;
+    row.incoherent_share = s.share;
+    row.scattered_power = match (s.share, row.rssi_a_mean, row.rssi_b_mean) {
+        (Some(sh), Some(ra), Some(rb)) => Some(crate::share::scattered_power(sh, ra, rb)),
+        _ => None,
+    };
+}
+
+/// The link statistics of one unit: every link, both scopes.
+///
+/// `with_share = false` (the unit pass): every grain and the periodograms, the
+/// share columns NULL. `with_share = true` (the share pass, Q73): the 5 s and
+/// 30 s rows only, with the share; no periodograms. The other columns of
+/// those rows are the same in both, because the same code runs on the same rows.
+pub fn link_stats(rows: &[Row], features: &[Frame], with_share: bool) -> LinkStats {
     let mut out = LinkStats::default();
-    for (key, frames) in prepare(rows, features) {
+    let grains: &[i64] = if with_share { &SHARE_GRAINS } else { &GRAINS };
+    for (key, link) in prepare(rows, features) {
+        let frames = &link.frames;
         let fs = link_fs(&frames.iter().map(|f| f.t_ns).collect::<Vec<_>>());
-        for &w in &GRAINS_2B {
+        for &w in grains {
             let w_ns = w * 1_000_000_000;
             let mut windows: BTreeMap<i64, Vec<&LinkFrame>> = BTreeMap::new();
-            for f in &frames {
+            for f in frames {
                 windows.entry(f.t_ns.div_euclid(w_ns)).or_default().push(f);
             }
             for (k, mut all) in windows {
                 // Time order inside the window; the state already ran in delivery order.
                 all.sort_by_key(|f| f.t_ns);
                 let start = k * w_ns;
+                let other = link
+                    .dropped
+                    .iter()
+                    .filter(|t| t.div_euclid(w_ns) == k)
+                    .count();
                 let sounding: Vec<&LinkFrame> =
                     all.iter().copied().filter(|f| f.sounding).collect();
                 for (scope, sel) in [("all", &all), ("sounding", &sounding)] {
                     if sel.len() < 2 {
                         continue;
                     }
-                    out.rows
-                        .entry(w)
-                        .or_default()
-                        .push(window_row(&key, scope, w, start, sel, fs));
-                    if let Some(s) = window_spectrum(&key, scope, w, start, sel) {
-                        out.spectra.entry(w).or_default().push(s);
+                    let mut row = window_row(&key, scope, w, start, sel, fs);
+                    row.nchain = link.nchain;
+                    row.n_other_geometry = other;
+                    if SHARE_GRAINS.contains(&w) {
+                        let a: Vec<f64> = sel.iter().filter_map(|f| f.rssi_a).collect();
+                        let b: Vec<f64> = sel.iter().filter_map(|f| f.rssi_b).collect();
+                        row.rssi_a_mean = mean(&a);
+                        row.rssi_b_mean = mean(&b);
+                        if with_share {
+                            share_of(rows, sel, link.nchain, &mut row);
+                        }
+                    }
+                    out.rows.entry(w).or_default().push(row);
+                    if !with_share && SPECTRUM_GRAINS.contains(&w) {
+                        if let Some(s) = window_spectrum(&key, scope, w, start, sel) {
+                            out.spectra.entry(w).or_default().push(s);
+                        }
                     }
                 }
             }
@@ -606,53 +752,94 @@ fn key_fields() -> Vec<Field> {
     ]
 }
 
-/// Columns of `csi_link_<w>s` after the key, in order: (name, 2 s only).
-pub const STAT_COLUMNS: [(&str, bool); 24] = [
-    ("n_frames", false),
-    ("rate_hz", false),
-    ("n_ratio", false),
-    ("fs_hz", false),
-    ("rssi_mean", false),
-    ("rssi_sd", false),
-    ("dab_mean", false),
-    ("dab_sd", false),
-    ("ratio_amp_sd_db", false),
-    ("ratio_amp_mad_db", false),
-    ("doppler_fraction", false),
-    ("n_subwindows", true),
-    ("doppler_pw_20_60_mean", true),
-    ("doppler_pw_20_60_max", true),
-    ("doppler_pw_5_20_mean", true),
-    ("doppler_pw_5_20_max", true),
-    ("n_steps", true),
-    ("n_swaps", true),
-    ("n_offsets", true),
-    ("dphi_mean", true),
-    ("damp_mean", true),
-    ("c2_mean", true),
-    ("session_age_s", false),
-    ("reducer", false),
-];
+/// How a statistics column is read from a row.
+#[derive(Clone, Copy)]
+pub enum Get {
+    F(fn(&LinkRow) -> Option<f64>),
+    I(fn(&LinkRow) -> Option<i64>),
+}
 
-fn stat_type(name: &str) -> DataType {
-    match name {
-        "n_frames" | "n_ratio" | "n_subwindows" | "n_steps" | "n_swaps" | "n_offsets" => {
-            DataType::Int64
-        }
-        "reducer" => DataType::Utf8,
-        _ => DataType::Float64,
+const G2: u8 = 1;
+const G5: u8 = 2;
+const G30: u8 = 4;
+const ALL: u8 = G2 | G5 | G30;
+
+fn grain_bit(w: i64) -> u8 {
+    match w {
+        2 => G2,
+        5 => G5,
+        30 => G30,
+        _ => 0,
     }
 }
 
+fn us(v: Option<usize>) -> Option<i64> {
+    v.map(|x| x as i64)
+}
+
+/// Columns of `csi_link_<w>s` between the key and `session_age_s, reducer`, in
+/// order, with the grains that carry each (`monad_knowledge.lake.lake2.LINK_DDL`
+/// must list the same).
+pub const STAT_COLUMNS: &[(&str, u8, Get)] = &[
+    ("n_frames", ALL, Get::I(|r| Some(r.n_frames as i64))),
+    (
+        "rate_hz",
+        ALL,
+        Get::F(|r| Some(r.n_frames as f64 / r.window_seconds as f64)),
+    ),
+    ("nchain", ALL, Get::I(|r| Some(r.nchain as i64))),
+    (
+        "n_other_geometry",
+        ALL,
+        Get::I(|r| Some(r.n_other_geometry as i64)),
+    ),
+    ("rssi_mean", ALL, Get::F(|r| r.rssi_mean)),
+    ("rssi_sd", ALL, Get::F(|r| r.rssi_sd)),
+    ("dab_mean", ALL, Get::F(|r| r.dab_mean)),
+    ("dab_sd", ALL, Get::F(|r| r.dab_sd)),
+    ("n_ratio", G2 | G30, Get::I(|r| Some(r.n_ratio as i64))),
+    ("fs_hz", G2 | G30, Get::F(|r| Some(r.fs_hz))),
+    ("ratio_amp_sd_db", G2 | G30, Get::F(|r| r.ratio_amp_sd_db)),
+    ("ratio_amp_mad_db", G2 | G30, Get::F(|r| r.ratio_amp_mad_db)),
+    ("doppler_fraction", G2 | G30, Get::F(|r| r.doppler_fraction)),
+    ("n_subwindows", G2, Get::I(|r| us(r.n_subwindows))),
+    ("doppler_pw_20_60_mean", G2, Get::F(|r| r.bands_mean[0])),
+    ("doppler_pw_20_60_max", G2, Get::F(|r| r.bands_max[0])),
+    ("doppler_pw_5_20_mean", G2, Get::F(|r| r.bands_mean[1])),
+    ("doppler_pw_5_20_max", G2, Get::F(|r| r.bands_max[1])),
+    ("n_steps", G2, Get::I(|r| us(r.n_steps))),
+    ("n_swaps", G2, Get::I(|r| us(r.n_swaps))),
+    ("n_offsets", G2, Get::I(|r| us(r.n_offsets))),
+    ("dphi_mean", G2, Get::F(|r| r.dphi_mean)),
+    ("damp_mean", G2, Get::F(|r| r.damp_mean)),
+    ("c2_mean", G2, Get::F(|r| r.c2_mean)),
+    ("rssi_a_mean", G5 | G30, Get::F(|r| r.rssi_a_mean)),
+    ("rssi_b_mean", G5 | G30, Get::F(|r| r.rssi_b_mean)),
+    ("n_share_frames", G5 | G30, Get::I(|r| us(r.n_share_frames))),
+    ("n_kept", G5 | G30, Get::I(|r| us(r.n_kept))),
+    ("state_share", G5 | G30, Get::F(|r| r.state_share)),
+    ("noise_share", G5 | G30, Get::F(|r| r.noise_share)),
+    ("swap_share", G5 | G30, Get::F(|r| r.swap_share)),
+    ("incoherent_share", G5 | G30, Get::F(|r| r.incoherent_share)),
+    ("scattered_power", G5 | G30, Get::F(|r| r.scattered_power)),
+];
+
 /// The Arrow schema of `csi_link_<w>s`.
 pub fn stats_schema(w: i64) -> SchemaRef {
+    let bit = grain_bit(w);
     let mut f = key_fields();
-    for (name, two_only) in STAT_COLUMNS {
-        if two_only && w != 2 {
+    for &(name, grains, get) in STAT_COLUMNS {
+        if grains & bit == 0 {
             continue;
         }
-        f.push(Field::new(name, stat_type(name), true));
+        let t = match get {
+            Get::F(_) => DataType::Float64,
+            Get::I(_) => DataType::Int64,
+        };
+        f.push(Field::new(name, t, true));
     }
+    f.push(Field::new("session_age_s", DataType::Float64, true));
+    f.push(Field::new("reducer", DataType::Utf8, true));
     Arc::new(Schema::new(f))
 }
 
@@ -752,16 +939,36 @@ fn write(path: &Path, schema: SchemaRef, cols: Vec<ArrayRef>) -> Result<(), Stri
     Ok(())
 }
 
-/// Write `csi_link_<w>s.parquet` and `csi_link_spectrum_<w>s.parquet` per 2b grain.
+/// The unit pass's files: `csi_link_<w>s.parquet` for every grain and
+/// `csi_link_spectrum_<w>s.parquet` for the spectrum grains.
 /// Returns `(table, path, rows)` for every file written.
 pub fn write_link_files(
     stats: &LinkStats,
     u: &LinkUnit,
     out_dir: &Path,
 ) -> Result<Vec<(String, PathBuf, usize)>, String> {
+    write_tables(stats, u, out_dir, &GRAINS, true)
+}
+
+/// The share pass's files: `csi_link_5s.parquet` and `csi_link_30s.parquet`.
+pub fn write_share_files(
+    stats: &LinkStats,
+    u: &LinkUnit,
+    out_dir: &Path,
+) -> Result<Vec<(String, PathBuf, usize)>, String> {
+    write_tables(stats, u, out_dir, &SHARE_GRAINS, false)
+}
+
+fn write_tables(
+    stats: &LinkStats,
+    u: &LinkUnit,
+    out_dir: &Path,
+    grains: &[i64],
+    spectra_too: bool,
+) -> Result<Vec<(String, PathBuf, usize)>, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let mut written = Vec::new();
-    for &w in &GRAINS_2B {
+    for &w in grains {
         let rows: &[LinkRow] = stats.rows.get(&w).map(Vec::as_slice).unwrap_or(&[]);
         let k = keys(rows.iter().map(|r| {
             (
@@ -774,35 +981,15 @@ pub fn write_link_files(
             )
         }));
         let (mut cols, age) = k.arrays(u);
-        let f = |g: fn(&LinkRow) -> Option<f64>| -> ArrayRef {
-            Arc::new(rows.iter().map(g).collect::<Float64Array>())
-        };
-        let i = |g: fn(&LinkRow) -> Option<i64>| -> ArrayRef {
-            Arc::new(rows.iter().map(g).collect::<Int64Array>())
-        };
-        cols.push(i(|r| Some(r.n_frames as i64)));
-        cols.push(f(|r| Some(r.n_frames as f64 / r.window_seconds as f64)));
-        cols.push(i(|r| Some(r.n_ratio as i64)));
-        cols.push(f(|r| Some(r.fs_hz)));
-        cols.push(f(|r| r.rssi_mean));
-        cols.push(f(|r| r.rssi_sd));
-        cols.push(f(|r| r.dab_mean));
-        cols.push(f(|r| r.dab_sd));
-        cols.push(f(|r| r.ratio_amp_sd_db));
-        cols.push(f(|r| r.ratio_amp_mad_db));
-        cols.push(f(|r| r.doppler_fraction));
-        if w == 2 {
-            cols.push(i(|r| r.n_subwindows.map(|v| v as i64)));
-            cols.push(f(|r| r.bands_mean[0]));
-            cols.push(f(|r| r.bands_max[0]));
-            cols.push(f(|r| r.bands_mean[1]));
-            cols.push(f(|r| r.bands_max[1]));
-            cols.push(i(|r| r.n_steps.map(|v| v as i64)));
-            cols.push(i(|r| r.n_swaps.map(|v| v as i64)));
-            cols.push(i(|r| r.n_offsets.map(|v| v as i64)));
-            cols.push(f(|r| r.dphi_mean));
-            cols.push(f(|r| r.damp_mean));
-            cols.push(f(|r| r.c2_mean));
+        let bit = grain_bit(w);
+        for &(_, grains, get) in STAT_COLUMNS {
+            if grains & bit == 0 {
+                continue;
+            }
+            cols.push(match get {
+                Get::F(g) => Arc::new(rows.iter().map(g).collect::<Float64Array>()) as ArrayRef,
+                Get::I(g) => Arc::new(rows.iter().map(g).collect::<Int64Array>()) as ArrayRef,
+            });
         }
         cols.push(Arc::new(Float64Array::from(age)));
         cols.push(Arc::new(StringArray::from(vec![
@@ -812,6 +999,9 @@ pub fn write_link_files(
         let path = out_dir.join(format!("csi_link_{w}s.parquet"));
         write(&path, stats_schema(w), cols)?;
         written.push((format!("csi_link_{w}s"), path, rows.len()));
+        if !spectra_too || !SPECTRUM_GRAINS.contains(&w) {
+            continue;
+        }
 
         let spectra: &[SpectrumRow] = stats.spectra.get(&w).map(Vec::as_slice).unwrap_or(&[]);
         let k = keys(spectra.iter().map(|r| {

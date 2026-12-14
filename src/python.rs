@@ -399,6 +399,45 @@ fn manifest_dict<'py>(
     Ok(d)
 }
 
+/// IP-185 Q73, the share pass: the 5 s and 30 s link tables WITH the
+/// incoherent share, rebuilt from a unit's `csi_frames` parts (local files).
+///
+/// `unit` carries `host`, `session_id`, `segment_index`, `segment_key`,
+/// `session_start_ns` and `n_groups` (the unit pass's `params["n_groups"]`).
+/// Returns `[{table, path, rows}]` for `csi_link_5s` and `csi_link_30s`.
+#[pyfunction]
+#[pyo3(signature = (parts, unit, out_dir))]
+fn share_unit<'py>(
+    py: Python<'py>,
+    parts: Vec<String>,
+    unit: &Bound<'py, PyDict>,
+    out_dir: &str,
+) -> PyResult<Bound<'py, PyList>> {
+    let u = crate::links::LinkUnit {
+        host: get(unit, "host")?,
+        session_id: get(unit, "session_id")?,
+        segment_index: get(unit, "segment_index")?,
+        segment_key: get(unit, "segment_key")?,
+        session_start_ns: get(unit, "session_start_ns")?,
+        reducer: format!("native-{}", crate::REDUCER_VERSION),
+    };
+    let n_groups: usize = get(unit, "n_groups")?;
+    let paths: Vec<std::path::PathBuf> = parts.iter().map(std::path::PathBuf::from).collect();
+    let dst = Path::new(out_dir).to_path_buf();
+    let files = py
+        .allow_threads(|| crate::frames::share_pass(&paths, n_groups, &u, &dst))
+        .map_err(PyValueError::new_err)?;
+    let out = PyList::empty(py);
+    for (table, path, rows) in files {
+        let e = PyDict::new(py);
+        e.set_item("table", table)?;
+        e.set_item("path", path.to_string_lossy().to_string())?;
+        e.set_item("rows", rows)?;
+        out.append(e)?;
+    }
+    Ok(out)
+}
+
 /// The version of the `csi_frames` row (IP-185).
 #[pyfunction]
 fn frames_version() -> &'static str {
@@ -424,6 +463,7 @@ fn csi_reduce(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reduction_schema, m)?)?;
     m.add_function(wrap_pyfunction!(frames_unit, m)?)?;
     m.add_function(wrap_pyfunction!(decode_unit, m)?)?;
+    m.add_function(wrap_pyfunction!(share_unit, m)?)?;
     m.add_function(wrap_pyfunction!(frames_version, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())

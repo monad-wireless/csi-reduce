@@ -191,6 +191,24 @@ fn a_unit_without_any_timestamp_uses_the_fallback_day() {
 }
 
 #[test]
+fn the_parts_give_back_every_record_exactly() {
+    use csi_reduce::frames::{read_parts, read_rows};
+
+    let d = dir("e");
+    let src = d.join("capture.csiq.zst");
+    fixtures::write_container(&src, 600, true).unwrap();
+    let out = frames_unit(&src, Kind::Csiq, &key(), &d.join("out")).unwrap();
+    let paths: Vec<PathBuf> = out.parts.iter().map(|p| p.path.clone()).collect();
+    let back = read_parts(&paths).unwrap();
+    let (orig, _) = read_rows(&src, Kind::Csiq).unwrap();
+    assert_eq!(back.len(), orig.len());
+    for (b, o) in back.iter().zip(&orig) {
+        assert_eq!((b.ordinal, b.t_ns, b.ftm), (o.ordinal, o.t_ns, o.ftm));
+        assert_eq!(b.rec, o.rec, "ordinal {}", o.ordinal);
+    }
+}
+
+#[test]
 fn a_cut_container_keeps_its_prefix_and_says_why() {
     let d = dir("d");
     let full = d.join("full.csiq");

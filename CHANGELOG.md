@@ -1,5 +1,20 @@
 # Changelog
 
+## reducer version 3, IP-185 slice 2c (2026-12-14)
+
+- `share.rs`: the incoherent share of `csi/scattered.py` (`similarity`,
+  `dominant`, `align`, `incoherent_share`, `scattered_power`), float32 where
+  numpy is float32 before the state cut; 52-tone edge drop kept.
+- `links.rs`: a 5 s grain; the share columns at 5 s and 30 s; one chain count
+  per link (the most common over the unit); `STAT_COLUMNS` as one table of
+  name, grains and getter for the schema and the data.
+- The share runs in its own pass: `frames::read_parts` rebuilds a unit's
+  records from its `csi_frames` parts, `frames::share_pass` and Python
+  `share_unit` write the 5 s and 30 s tables with the share. `decode_unit`
+  leaves the share NULL.
+- `fixtures::wide_tone_record`; `examples/time_unit_pass.rs` times a 52-tone
+  and a 996-tone unit.
+
 ## reducer version 3, IP-185 slice 2b (2026-12-14)
 
 - `links.rs`: the per-link statistics of `csi_link_2s` and `csi_link_30s`

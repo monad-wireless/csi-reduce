@@ -27,6 +27,7 @@ pub mod links;
 pub mod npcompat;
 pub mod reduce;
 pub mod rows;
+pub mod share;
 pub mod source;
 
 #[cfg(feature = "python")]
