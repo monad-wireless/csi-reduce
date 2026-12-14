@@ -388,10 +388,37 @@ pub fn unit_pass(
     params: crate::reduce::Params,
     sink: impl FnMut(crate::reduce::PacketBatch) -> Result<(), String>,
 ) -> Result<(FramesOut, crate::reduce::Reduction), String> {
+    let (out, reduction, _) = unit_pass_links(path, kind, key, out_dir, params, None, sink)?;
+    Ok((out, reduction))
+}
+
+/// One file the link statistics wrote: `(table, path, rows)`.
+pub type LinkFile = (String, PathBuf, usize);
+
+/// [unit_pass] plus the 2b link statistics when `links` is given: the files
+/// `csi_link_{2,30}s.parquet` and `csi_link_spectrum_{2,30}s.parquet` under
+/// `out_dir/links`.
+pub fn unit_pass_links(
+    path: &Path,
+    kind: Kind,
+    key: &UnitKey,
+    out_dir: &Path,
+    params: crate::reduce::Params,
+    links: Option<&crate::links::LinkUnit>,
+    sink: impl FnMut(crate::reduce::PacketBatch) -> Result<(), String>,
+) -> Result<(FramesOut, crate::reduce::Reduction, Vec<LinkFile>), String> {
     let (rows, truncation) = read_rows(path, kind)?;
     let frames = write_frames(key, &rows, truncation.clone(), out_dir)?;
-    let reduction = crate::rows::reduce_rows(&rows, params, truncation, sink)?;
-    Ok((frames, reduction))
+    let features = crate::rows::features(&rows, params.n_groups);
+    let files = match links {
+        Some(u) => {
+            let stats = crate::links::link_stats(&rows, &features);
+            crate::links::write_link_files(&stats, u, &out_dir.join("links"))?
+        }
+        None => Vec::new(),
+    };
+    let reduction = crate::rows::reduce_with(&rows, features, params, truncation, sink)?;
+    Ok((frames, reduction, files))
 }
 
 /// Every record of a capture in container order, and the reader's truncation note.

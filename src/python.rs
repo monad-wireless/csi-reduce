@@ -312,13 +312,26 @@ fn decode_unit<'py>(
         segment_index: key.segment_index.map(i64::from),
     };
     let kind = Kind::parse(kind).map_err(PyValueError::new_err)?;
+    // The 2b link statistics run when the unit names its host and session start.
+    let links = match (unit.get_item("host")?, unit.get_item("session_start_ns")?) {
+        (Some(h), Some(s)) => Some(crate::links::LinkUnit {
+            host: h.extract()?,
+            session_id: key.session_id.clone(),
+            segment_index: key.segment_index,
+            segment_key: key.segment_key,
+            session_start_ns: s.extract()?,
+            reducer: format!("native-{}", crate::REDUCER_VERSION),
+        }),
+        _ => None,
+    };
     let mut sink_err: Option<PyErr> = None;
-    let result = crate::frames::unit_pass(
+    let result = crate::frames::unit_pass_links(
         Path::new(path),
         kind,
         &key,
         Path::new(out_dir),
         p,
+        links.as_ref(),
         |batch| {
             let call = batch_dict(py, &batch).and_then(|d| packet_sink.call1((d,)).map(|_| ()));
             call.map_err(|e| {
@@ -329,10 +342,19 @@ fn decode_unit<'py>(
         },
     );
     match result {
-        Ok((frames, reduction)) => {
+        Ok((frames, reduction, files)) => {
             let d = PyDict::new(py);
             d.set_item("frames", manifest_dict(py, &frames)?)?;
             d.set_item("reduction", result_dict(py, &reduction)?)?;
+            let links = PyList::empty(py);
+            for (table, path, rows) in files {
+                let e = PyDict::new(py);
+                e.set_item("table", table)?;
+                e.set_item("path", path.to_string_lossy().to_string())?;
+                e.set_item("rows", rows)?;
+                links.append(e)?;
+            }
+            d.set_item("links", links)?;
             Ok(d)
         }
         Err(msg) => Err(sink_err

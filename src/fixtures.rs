@@ -100,13 +100,77 @@ pub fn record(i: u64) -> CsiRecord {
     }
 }
 
+/// Frequency of the walker-like tone in [tone_record] (Hz).
+pub const TONE_HZ: f64 = 30.0;
+
+/// Record `i` of the tone stream (IP-185 Q47): a 2-chain, 52-tone injector at
+/// 250 frames/s from [START_NS] + 1 s (a UTC midnight), every record timed,
+/// chain 0's phase carrying `0.8 sin(2π·30 Hz·t)`, chain 1 steady, both chains
+/// at -50 dBm. The two-chain ratio phase is that sine, so its periodogram
+/// peaks at 30 Hz.
+pub fn tone_record(i: u64) -> CsiRecord {
+    let ntone = 52usize;
+    let t = i as f64 * STEP_NS as f64 / 1e9;
+    let mut iq = Vec::with_capacity(2 * 2 * ntone);
+    for chain in 0..2 {
+        for tone in 0..ntone {
+            let phase = if chain == 0 {
+                0.8 * (2.0 * std::f64::consts::PI * TONE_HZ * t).sin() + 0.01 * tone as f64
+            } else {
+                0.01 * tone as f64
+            };
+            let amp = 600.0 + 40.0 * chain as f64 + tone as f64;
+            iq.push((amp * phase.sin()) as i16); // imaginary first
+            iq.push((amp * phase.cos()) as i16); // then real
+        }
+    }
+    CsiRecord {
+        ftm: (i as u32).wrapping_mul(1_280_000),
+        us: i as u32 * 4000,
+        unix_ts_ns: START_NS + 1_000_000_000 + i * STEP_NS,
+        rnf: 0x4100,
+        phy: Some(PhyLabel {
+            modulation: Modulation::LegacyOfdm,
+            mcs: 0,
+            nss: 1,
+        }),
+        bw_antsel: csiq::raw::decode_bw_antsel(0x4100),
+        mono_us: Some(i * 4000),
+        vendor_hdr: None,
+        node: NodeState::default(),
+        sensing: None,
+        seq: (i % 256) as u8,
+        nrx: 2,
+        ntx: 1,
+        ntone: ntone as u16,
+        rssi: vec![-50, -50],
+        src_mac: INJECTOR,
+        channel: 48,
+        width: Width::Ht20,
+        iq,
+    }
+}
+
 /// Write records `0..n` as a CSIQ container at `path` (zstd when `zst`).
 pub fn write_container(path: &Path, n: u64, zst: bool) -> std::io::Result<()> {
+    write_records(path, (0..n).map(record), zst)
+}
+
+/// Write [tone_record] `0..n` as a CSIQ container at `path` (zstd when `zst`).
+pub fn write_tone_container(path: &Path, n: u64, zst: bool) -> std::io::Result<()> {
+    write_records(path, (0..n).map(tone_record), zst)
+}
+
+fn write_records(
+    path: &Path,
+    records: impl Iterator<Item = CsiRecord>,
+    zst: bool,
+) -> std::io::Result<()> {
     let mut buf = Vec::new();
     {
         let mut w = Writer::new(&mut buf, None).map_err(std::io::Error::other)?;
-        for i in 0..n {
-            w.write_record(&record(i)).map_err(std::io::Error::other)?;
+        for r in records {
+            w.write_record(&r).map_err(std::io::Error::other)?;
         }
         w.finish().map_err(std::io::Error::other)?;
     }

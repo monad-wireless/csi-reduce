@@ -1,5 +1,18 @@
 # Changelog
 
+## reducer version 3, IP-185 slice 2b (2026-12-14)
+
+- `links.rs`: the per-link statistics of `csi_link_2s` and `csi_link_30s`
+  (every transmitter, scopes `all` and `sounding`, UTC windows) and the two
+  periodograms (ratio phase and amplitude) by a Lomb-Scargle recurrence on the
+  uniform `k / W` grid. `decode_unit` writes them when the unit argument names
+  `host` and `session_start_ns`.
+- `fixtures::tone_record` and a 64 s tone unit in `write_fixtures`; the
+  earlier fixtures are byte-identical.
+- `examples/time_periodogram.rs`, `examples/time_unit_pass.rs`.
+- `reduce.rs`: `Orientation`, `lombscargle` and `band_power` are
+  `pub(crate)`; no value changes.
+
 ## reducer version 3, IP-185 slice 2a (2026-12-13)
 
 - `RowReducer` (`reduce.rs`): the per-record loop of `reduce_segment` as a

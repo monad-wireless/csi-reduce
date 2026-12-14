@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use csi_reduce::fixtures::write_container;
+use csi_reduce::fixtures::{write_container, write_tone_container};
 
 fn main() -> std::io::Result<()> {
     let dir = PathBuf::from(
@@ -27,6 +27,9 @@ fn main() -> std::io::Result<()> {
     let bytes = std::fs::read(&full)?;
     std::fs::write(dir.join("unit-cut.csiq"), &bytes[..bytes.len() - 100])?;
     std::fs::remove_file(full)?;
-    println!("wrote 3 fixtures to {}", dir.display());
+    // A 30 Hz walker-like tone on the two-chain ratio, 64 s at 250 frames/s:
+    // two whole 30 s windows and the 2 s windows inside them (IP-185 Q47).
+    write_tone_container(&dir.join("unit-tone.csiq.zst"), 16_000, true)?;
+    println!("wrote 4 fixtures to {}", dir.display());
     Ok(())
 }

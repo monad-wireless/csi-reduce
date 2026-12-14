@@ -57,8 +57,19 @@ pub fn reduce_rows(
     truncation: Option<String>,
     sink: impl FnMut(PacketBatch) -> Result<(), String>,
 ) -> Result<Reduction, String> {
-    let n_groups = params.n_groups;
-    let frames = features(rows, n_groups);
+    let frames = features(rows, params.n_groups);
+    reduce_with(rows, frames, params, truncation, sink)
+}
+
+/// As [reduce_rows], with the frame features already computed (one feature
+/// pass feeds both this and the link statistics).
+pub fn reduce_with(
+    rows: &[Row],
+    frames: Vec<Frame>,
+    params: Params,
+    truncation: Option<String>,
+    sink: impl FnMut(PacketBatch) -> Result<(), String>,
+) -> Result<Reduction, String> {
     let mut r = RowReducer::new(params, sink)?;
     for (row, fr) in rows.iter().zip(frames) {
         r.push(&row.rec, fr, row.ordinal)?;

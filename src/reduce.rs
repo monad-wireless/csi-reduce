@@ -273,7 +273,7 @@ struct BlockScalars {
 
 /// `ingest._Orientation`.
 #[derive(Default)]
-struct Orientation {
+pub(crate) struct Orientation {
     swapped_parity: bool,
     offset: bool,
     prev: Option<(f64, f64)>,
@@ -289,7 +289,7 @@ impl Orientation {
     }
 
     /// `ingest._orient`: advance by one frame as read; `(swapped, offset)` for this step.
-    fn step(&mut self, phase: f64, amp: f64) -> (bool, bool) {
+    pub(crate) fn step(&mut self, phase: f64, amp: f64) -> (bool, bool) {
         let mut swap = false;
         let mut off = false;
         if let Some((p0, a0)) = self.prev {
@@ -320,7 +320,7 @@ impl Orientation {
     }
 
     /// `ingest._corrected`.
-    fn corrected(&self, phase: f64, amp: f64) -> (f64, f64) {
+    pub(crate) fn corrected(&self, phase: f64, amp: f64) -> (f64, f64) {
         let s = self.sigma();
         (
             np::wrap(s * (phase - if self.offset { PI } else { 0.0 })),
@@ -339,7 +339,7 @@ fn band_grid(lo: f64, hi: f64, seconds: f64) -> (Vec<f64>, Vec<f64>) {
 }
 
 /// `ingest._lombscargle`: the unnormalised Press & Rybicki periodogram.
-fn lombscargle(t: &[f64], y: &[f64], omega: &[f64]) -> Vec<f64> {
+pub(crate) fn lombscargle(t: &[f64], y: &[f64], omega: &[f64]) -> Vec<f64> {
     let n = t.len();
     let mut out = Vec::with_capacity(omega.len());
     let mut buf_a = vec![0.0; n];
@@ -374,7 +374,7 @@ fn lombscargle(t: &[f64], y: &[f64], omega: &[f64]) -> Vec<f64> {
 }
 
 /// `ingest._band_power`: per-frame band power of a phase series, or `None`.
-fn band_power(t_ns: &[i64], phase: &[f64]) -> Option<[f64; 2]> {
+pub(crate) fn band_power(t_ns: &[i64], phase: &[f64]) -> Option<[f64; 2]> {
     let n = t_ns.len();
     if n < 30 {
         return None;
